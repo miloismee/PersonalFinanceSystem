@@ -69,24 +69,11 @@ Personal Finance System is a desktop finance application built with **Python + P
 
 ```
 Python/
-├── main.py               # 🚀 Entry point: initializes the Qt app, login flow, and main window
-├── main_window.py        # 🪟 Main window with sidebar navigation, sync toolbar, all tabs
-├── login_window.py       # 🔑 Login / unlock window (shows password input based on encryption state)
-├── database.py           # 🗄️ SQLite data-access layer (accounts, categories, transactions, debts, settings, ...)
-├── db_crypto.py          # 🔐 AES-256-GCM encryption, PBKDF2 key derivation, secure delete
-├── currency_converter.py # 💱 Multi-currency rates (open.er-api.com + fallback table), thread-safe singleton
-├── accounts_tab.py       # 🏦 Accounts tab (pie charts, allocation, transfers)
-├── balance_tab.py        # ⚖️ Balance tab (yearly review, monthly matrix, sparklines)
-├── transactions_tab.py   # 🧾 Transactions tab (multi-condition filtering, chip UI)
-├── debts_tab.py          # 💳 Debts / receivables tab (progress bars, composition pies)
-├── charts_tab.py         # 📊 Dashboard (trend charts, period summary, editable net worth)
-├── budget_tab.py         # 💼 Budget and forward-projection tab (earmarked funds, forecasts)
-├── notes_tab.py          # 📝 Notes tab
-├── sql_tab.py            # 💻 SQL console tab
-├── settings_tab.py       # ⚙️ Settings tab (currencies, categories, encryption, export)
-├── table_utils.py        # 📋 Table sorting / filtering / column-width persistence helpers
-├── font_utils.py         # 🔤 CJK font configuration helpers
-├── drive_sync.py         # ☁️ Google Drive upload/download (encrypted sync only)
+├── main.py               # 🚀 Entry point: Qt app, login/unlock dialog, main window, Drive sync bar
+├── core.py               # 🗄️ SQLite data layer, AES-256-GCM crypto, currency converter, Google Drive sync
+├── ui.py                 # 🎨 Shared styles, fonts, MplCanvas, hover tooltips, table sort/filter helpers
+├── tabs_overview.py      # 📊 Overview tabs: Dashboard, Balance Review (with Sankey), Budget & Forecast
+├── tabs_manage.py        # 💼 Management tabs: Accounts, Transactions, Debts, Notes, SQL Console, Settings
 ├── requirements.txt      # 📦 Python dependencies
 ├── .gitignore            # 🚫 Git ignore rules
 ├── finance.db            # 🗄️ Plaintext database (created on first run)
