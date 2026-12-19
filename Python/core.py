@@ -6,11 +6,14 @@ import gc
 import hashlib
 import importlib.util
 import io
+from contextlib import contextmanager
 import json
+import math
 import os
 import shutil
 import socket
 import sqlite3
+import stat
 import threading
 import time
 import urllib.request
@@ -47,42 +50,79 @@ def derive_key(password: str, salt: bytes) -> bytes:
     return kdf.derive(password.encode("utf-8"))
 
 
-def encrypt_bytes(data: bytes, key: bytes) -> bytes:
+AAD_VERSION = 2
+_SHRED_CHUNK_SIZE = 1024 * 1024  # 1 MiB chunked overwrite to prevent OOM
+
+
+def _build_aad(salt_hex: str = "", schema_version: int = SCHEMA_VERSION) -> bytes:
+    """Build Authenticated Associated Data binding ciphertext to metadata."""
+    return f"pfm-v{AAD_VERSION}|{salt_hex}|{schema_version}".encode("utf-8")
+
+
+def _atomic_write_bytes(dst_path: str, data: bytes, restrict_mode: bool = False):
+    """Atomically write bytes to dst_path via temp file + fsync + os.replace."""
+    parent = os.path.dirname(os.path.abspath(dst_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = dst_path + ".tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    mode = 0o600 if restrict_mode else 0o644
+    fd = os.open(tmp_path, flags, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+    os.replace(tmp_path, dst_path)
+    if restrict_mode:
+        try:
+            os.chmod(dst_path, 0o600)
+        except Exception:
+            pass
+
+
+def encrypt_bytes(data: bytes, key: bytes, aad: Optional[bytes] = None) -> bytes:
     nonce = os.urandom(_NONCE_LEN)
-    ct = AESGCM(key).encrypt(nonce, data, None)
+    ct = AESGCM(key).encrypt(nonce, data, aad)
     return nonce + ct
 
 
-def decrypt_bytes(blob: bytes, key: bytes) -> bytes:
+def decrypt_bytes(blob: bytes, key: bytes, aad: Optional[bytes] = None) -> bytes:
     nonce, ct = blob[:_NONCE_LEN], blob[_NONCE_LEN:]
-    return AESGCM(key).decrypt(nonce, ct, None)
+    return AESGCM(key).decrypt(nonce, ct, aad)
 
 
-def encrypt_file(src_path: str, dst_path: str, key: bytes):
+def encrypt_file(src_path: str, dst_path: str, key: bytes, aad: Optional[bytes] = None):
     with open(src_path, "rb") as f:
         data = f.read()
-    blob = encrypt_bytes(data, key)
-    with open(dst_path, "wb") as f:
-        f.write(blob)
+    blob = encrypt_bytes(data, key, aad=aad)
+    _atomic_write_bytes(dst_path, blob, restrict_mode=True)
 
 
-def decrypt_file(src_path: str, dst_path: str, key: bytes):
+def decrypt_file(src_path: str, dst_path: str, key: bytes, aad: Optional[bytes] = None):
     with open(src_path, "rb") as f:
         blob = f.read()
-    data = decrypt_bytes(blob, key)
-    with open(dst_path, "wb") as f:
-        f.write(data)
+    data = decrypt_bytes(blob, key, aad=aad)
+    _atomic_write_bytes(dst_path, data, restrict_mode=True)
 
 
-def make_verifier(key: bytes) -> str:
-    blob = encrypt_bytes(_VERIFIER_PLAINTEXT, key)
+def make_verifier(key: bytes, aad: Optional[bytes] = None) -> str:
+    blob = encrypt_bytes(_VERIFIER_PLAINTEXT, key, aad=aad)
     return base64.b64encode(blob).decode("ascii")
 
 
-def check_verifier(key: bytes, verifier_b64: str) -> bool:
+def check_verifier(key: bytes, verifier_b64: str, aad: Optional[bytes] = None) -> bool:
+    if not key or not verifier_b64:
+        return False
     try:
         blob = base64.b64decode(verifier_b64)
-        return decrypt_bytes(blob, key) == _VERIFIER_PLAINTEXT
+        return decrypt_bytes(blob, key, aad=aad) == _VERIFIER_PLAINTEXT
     except Exception:
         return False
 
@@ -92,30 +132,39 @@ def meta_path(db_path: str) -> str:
 
 
 def load_meta(db_path: str) -> dict:
+    """Load metadata JSON. Fails closed if an encrypted file exists with missing/corrupt meta."""
     p = meta_path(db_path)
+    has_enc = os.path.exists(enc_path(db_path))
     if not os.path.exists(p):
+        if has_enc:
+            return {"encryption": True, "_meta_error": "Encryption metadata file is missing."}
         return {"encryption": False}
     try:
         with open(p, "r", encoding="utf-8") as f:
             meta = json.load(f)
+        if not isinstance(meta, dict):
+            raise ValueError("Metadata must be a JSON object.")
+        if has_enc and not meta.get("encryption"):
+            return {"encryption": True, "_meta_error": "Encrypted database exists but metadata indicates encryption is disabled."}
         meta.setdefault("encryption", False)
         return meta
-    except Exception:
+    except Exception as e:
+        if has_enc:
+            return {"encryption": True, "_meta_error": f"Encryption metadata is corrupt: {e}"}
         return {"encryption": False}
 
 
 def save_meta(db_path: str, meta: dict):
-    with open(meta_path(db_path), "w", encoding="utf-8") as f:
-        json.dump(meta, f)
+    clean = {k: v for k, v in meta.items() if not k.startswith("_")}
+    payload = json.dumps(clean, ensure_ascii=False).encode("utf-8")
+    _atomic_write_bytes(meta_path(db_path), payload, restrict_mode=True)
 
 
 def enc_path(db_path: str) -> str:
     return db_path + ".enc"
 
 
-def secure_delete(path: str, retries: int = 6):
-    # Force GC so Windows SQLite connections release OS file locks before shred/delete.
-    gc.collect()
+def _shred_single_file(path: str, retries: int = 6):
     if not os.path.exists(path):
         return
     shred = path + ".shred"
@@ -130,7 +179,13 @@ def secure_delete(path: str, retries: int = 6):
         with open(shred, "r+b") as f:
             for _ in range(3):
                 f.seek(0)
-                f.write(os.urandom(size))
+                remaining = size
+                while remaining > 0:
+                    chunk = min(remaining, _SHRED_CHUNK_SIZE)
+                    f.write(os.urandom(chunk))
+                    remaining -= chunk
+                f.flush()
+                os.fsync(f.fileno())
     except Exception:
         pass
     last_err = None
@@ -148,8 +203,18 @@ def secure_delete(path: str, retries: int = 6):
             pass
 
 
-def plaintext_md5(data: bytes) -> str:
-    return hashlib.md5(data).hexdigest()
+def secure_delete(path: str, retries: int = 6):
+    # Force GC so Windows SQLite connections release OS file locks before shred/delete.
+    gc.collect()
+    _shred_single_file(path, retries=retries)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path + suffix
+        if os.path.exists(sidecar):
+            _shred_single_file(sidecar, retries=retries)
+
+
+def ciphertext_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def utc_now_iso() -> str:
@@ -164,15 +229,15 @@ def device_name() -> str:
 
 
 def update_meta_sync_info(meta: dict, *, updated_at: str = None,
-                          device: str = None, plaintext_data: bytes = None) -> dict:
-    """Augment a meta dict with lightweight sync/audit fields."""
-    meta = dict(meta)
+                          device: str = None, ciphertext_data: bytes = None) -> dict:
+    """Augment a meta dict with lightweight sync/audit fields without exposing plaintext hashes."""
+    meta = {k: v for k, v in meta.items() if k != "db_md5" and not k.startswith("_")}
     meta["schema_version"] = SCHEMA_VERSION
     meta["updated_at"] = updated_at if updated_at is not None else utc_now_iso()
     if device is not None:
         meta["device_name"] = device
-    if plaintext_data is not None:
-        meta["db_md5"] = plaintext_md5(plaintext_data)
+    if ciphertext_data is not None:
+        meta["enc_sha256"] = ciphertext_sha256(ciphertext_data)
     return meta
 
 
@@ -278,13 +343,36 @@ class CurrencyConverter:
         self._last_update = 0
 
     def prefetch_rates(self, currencies, base_currency: str):
-        """Fetch rates only for the given currencies against the base currency."""
-        for cur in set(currencies):
-            if cur != base_currency:
-                try:
-                    self.get_rate(cur, base_currency)
-                except Exception:
-                    pass
+        """Fetch all rates in one HTTP request and cache both directions (thread-safe)."""
+        needed = {c for c in currencies if c and c != base_currency}
+        if not needed:
+            return
+        try:
+            url = f"https://open.er-api.com/v6/latest/{base_currency}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("result") == "success" and "rates" in data:
+                rates = data["rates"]
+                now = datetime.datetime.now()
+                with self._lock:
+                    for cur in needed:
+                        if cur in rates and float(rates[cur]) > 0:
+                            r = float(rates[cur])
+                            self._rates[(base_currency, cur)] = r
+                            self._rate_times[(base_currency, cur)] = now
+                            self._rates[(cur, base_currency)] = 1.0 / r
+                            self._rate_times[(cur, base_currency)] = now
+                    self._last_update = time.time()
+                return
+        except Exception as e:
+            print(f"Failed to prefetch exchange rates: {e}")
+        # Fallback individually only for missing entries
+        for cur in needed:
+            try:
+                self.get_rate(cur, base_currency)
+            except Exception:
+                pass
 
     def get_supported_currencies(self) -> list:
         return ["CNY", "HKD", "USD", "EUR", "GBP", "JPY", "TWD", "KRW", "SGD", "AUD", "CAD"]
@@ -382,17 +470,159 @@ class Debt:
 
 
 class Database:
-    def __init__(self, db_path: str = "finance.db"):
+    def __init__(self, db_path: str = "finance.db", *, crypto_key: Optional[bytes] = None,
+                 plaintext_bytes: Optional[bytes] = None, in_memory: bool = False):
         self.db_path = db_path
-        self.crypto_key = None
+        self.crypto_key = crypto_key
+        self.in_memory = in_memory
+        self._mem_conn: Optional[sqlite3.Connection] = None
+        self._conn_lock = threading.RLock()
         self.converter = CurrencyConverter()
-        self.init_db()
         self._settings_cache = {}
+        self.data_version = 0
+        if in_memory:
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            if plaintext_bytes:
+                conn.deserialize(plaintext_bytes)
+            conn.execute("PRAGMA foreign_keys = ON")
+            self._mem_conn = conn
+        self.init_db()
+
+    @contextmanager
+    def _connect(self, *, write: bool = False):
+        """Yield a SQLite connection; always closes file connections and persists encrypted in-memory DBs."""
+        if self._mem_conn is not None:
+            with self._conn_lock:
+                conn = self._mem_conn
+                before_changes = conn.total_changes
+                try:
+                    yield conn
+                    conn.commit()
+                    if write or conn.total_changes != before_changes:
+                        self.data_version += 1
+                        self.persist_encrypted()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn.row_factory = None
+        else:
+            conn = sqlite3.connect(self.db_path)
+            before_changes = conn.total_changes
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                yield conn
+                conn.commit()
+                if write or conn.total_changes != before_changes:
+                    self.data_version += 1
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def export_bytes(self) -> bytes:
+        """Serialize the live database bytes without writing plaintext to disk."""
+        if self._mem_conn is not None:
+            with self._conn_lock:
+                self._mem_conn.commit()
+                return self._mem_conn.serialize()
+        src = sqlite3.connect(self.db_path)
+        tmp_mem = sqlite3.connect(":memory:")
+        try:
+            src.backup(tmp_mem)
+            return tmp_mem.serialize()
+        finally:
+            tmp_mem.close()
+            src.close()
+
+    def _get_aad(self, meta: dict) -> Optional[bytes]:
+        if meta.get("aad_version") == AAD_VERSION:
+            return _build_aad(meta.get("salt", ""), meta.get("schema_version", SCHEMA_VERSION))
+        return None
+
+    def persist_encrypted(self):
+        """Atomically encrypt and write the in-memory database to <db_path>.enc."""
+        if not self.crypto_key or self._mem_conn is None:
+            return
+        meta = load_meta(self.db_path)
+        if not meta.get("encryption") or meta.get("_meta_error"):
+            return
+        plaintext = self.export_bytes()
+        aad = self._get_aad(meta)
+        blob = encrypt_bytes(plaintext, self.crypto_key, aad=aad)
+        _atomic_write_bytes(enc_path(self.db_path), blob, restrict_mode=True)
+
+    def load_encrypted_bytes(self, plaintext_bytes: bytes):
+        """Replace the live in-memory database content after a cloud download."""
+        if self._mem_conn is not None:
+            with self._conn_lock:
+                try:
+                    self._mem_conn.close()
+                except Exception:
+                    pass
+                conn = sqlite3.connect(":memory:", check_same_thread=False)
+                conn.deserialize(plaintext_bytes)
+                conn.execute("PRAGMA foreign_keys = ON")
+                self._mem_conn = conn
+                self.in_memory = True
+                self._settings_cache.clear()
+            self.persist_encrypted()
+        else:
+            _atomic_write_bytes(self.db_path, plaintext_bytes, restrict_mode=True)
+            self._settings_cache.clear()
+
+    def switch_to_memory(self, crypto_key: bytes, plaintext_bytes: bytes):
+        """Transition an open file-backed Database to encrypted in-memory mode."""
+        with self._conn_lock:
+            if self._mem_conn is not None:
+                try:
+                    self._mem_conn.close()
+                except Exception:
+                    pass
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.deserialize(plaintext_bytes)
+            conn.execute("PRAGMA foreign_keys = ON")
+            self._mem_conn = conn
+            self.in_memory = True
+            self.crypto_key = crypto_key
+
+    def switch_to_file(self, plaintext_bytes: bytes):
+        """Transition an encrypted in-memory Database back to an unencrypted file."""
+        with self._conn_lock:
+            _atomic_write_bytes(self.db_path, plaintext_bytes, restrict_mode=True)
+            if self._mem_conn is not None:
+                try:
+                    self._mem_conn.close()
+                except Exception:
+                    pass
+                self._mem_conn = None
+            self.in_memory = False
+            self.crypto_key = None
+
+    def close(self):
+        with self._conn_lock:
+            if self._mem_conn is not None:
+                try:
+                    self.persist_encrypted()
+                except Exception:
+                    pass
+                try:
+                    self._mem_conn.close()
+                except Exception:
+                    pass
+                self._mem_conn = None
 
     def get_setting(self, key: str, default=None) -> str:
         if key in self._settings_cache:
             return self._settings_cache[key]
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT value FROM settings WHERE key=?", (key,))
             row = cursor.fetchone()
@@ -401,7 +631,7 @@ class Database:
             return value
 
     def set_setting(self, key: str, value: str):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -442,7 +672,7 @@ class Database:
 
     def clear_all(self):
         """Remove all user data while keeping app settings."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             for tbl in ("transactions", "accounts", "debts", "net_worth_history",
                         "earmarked_funds", "budget_forecast", "notes"):
@@ -466,7 +696,7 @@ class Database:
 
     # ----- Budget: earmarked funds -----
     def get_funds(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("SELECT * FROM earmarked_funds ORDER BY id")
@@ -480,7 +710,7 @@ class Database:
             return out
 
     def add_fund(self, name, amount, category_ids):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 "INSERT INTO earmarked_funds (name, amount, categories) VALUES (?, ?, ?)",
@@ -490,7 +720,7 @@ class Database:
             return cur.lastrowid
 
     def update_fund(self, fid, name, amount, category_ids):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 "UPDATE earmarked_funds SET name=?, amount=?, categories=? WHERE id=?",
@@ -499,14 +729,14 @@ class Database:
             conn.commit()
 
     def delete_fund(self, fid):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute("DELETE FROM earmarked_funds WHERE id=?", (fid,))
             conn.commit()
 
     # ----- Budget: manual forecast overrides -----
     def get_forecast(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("SELECT * FROM budget_forecast")
@@ -519,7 +749,7 @@ class Database:
             return out
 
     def set_forecast_cell(self, month, field, value):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 "SELECT assets, liabilities, income, expense FROM budget_forecast WHERE month=?",
@@ -541,28 +771,28 @@ class Database:
             conn.commit()
 
     def delete_forecast(self, month):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute("DELETE FROM budget_forecast WHERE month=?", (month,))
             conn.commit()
 
     # ----- Notes -----
     def get_notes(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("SELECT * FROM notes ORDER BY updated_at DESC")
             return [dict(row) for row in cur.fetchall()]
 
     def add_note(self, content: str) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute("INSERT INTO notes (content) VALUES (?)", (content,))
             conn.commit()
             return cur.lastrowid
 
     def update_note(self, note_id: int, content: str):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 "UPDATE notes SET content=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -571,14 +801,14 @@ class Database:
             conn.commit()
 
     def delete_note(self, note_id: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute("DELETE FROM notes WHERE id=?", (note_id,))
             conn.commit()
 
     # ----- Net Worth History -----
     def upsert_net_worth(self, date_str: str, assets: float, liabilities: float):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "INSERT OR REPLACE INTO net_worth_history (date, assets, liabilities) VALUES (?, ?, ?)",
@@ -587,7 +817,7 @@ class Database:
             conn.commit()
 
     def upsert_net_worth_if_missing(self, date_str: str, assets: float, liabilities: float):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT 1 FROM net_worth_history WHERE date=?", (date_str,))
             if cursor.fetchone() is None:
@@ -598,14 +828,14 @@ class Database:
                 conn.commit()
 
     def get_net_worth_history(self) -> List[Dict]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM net_worth_history ORDER BY date")
             return [dict(row) for row in cursor.fetchall()]
 
     def get_latest_net_worth_before(self, date_str: str) -> Optional[Dict]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(
@@ -617,7 +847,7 @@ class Database:
 
     # ----- Schema Initialization -----
     def init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             for _t in ("investments", "investment_platforms", "investment_monthly"):
@@ -671,6 +901,7 @@ class Database:
             for alter_sql in (
                 "ALTER TABLE transactions ADD COLUMN currency TEXT DEFAULT ''",
                 "ALTER TABLE transactions ADD COLUMN exchange_rate REAL DEFAULT 0",
+                "ALTER TABLE transactions ADD COLUMN account_delta REAL DEFAULT 0",
             ):
                 try:
                     cursor.execute(alter_sql)
@@ -807,14 +1038,14 @@ class Database:
 
     # ----- Accounts -----
     def get_accounts(self) -> List[Account]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM accounts ORDER BY created_at DESC")
             return [Account(**dict(row)) for row in cursor.fetchall()]
 
     def add_account(self, account: Account) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "INSERT INTO accounts (name, currency, balance, account_type, notes) VALUES (?, ?, ?, ?, ?)",
@@ -824,7 +1055,7 @@ class Database:
             return cursor.lastrowid
 
     def update_account(self, account: Account):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "UPDATE accounts SET name=?, currency=?, balance=?, account_type=?, notes=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -833,8 +1064,13 @@ class Database:
             conn.commit()
 
     def transfer_between_accounts(self, from_id: int, to_id: int, amount: float):
-        with sqlite3.connect(self.db_path) as conn:
+        if from_id == to_id:
+            raise ValueError("Source and destination accounts must be different")
+        if not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0:
+            raise ValueError("Transfer amount must be a positive number")
+        with self._connect(write=True) as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
                 "SELECT id, balance, currency FROM accounts WHERE id IN (?, ?)",
                 (from_id, to_id)
@@ -857,14 +1093,14 @@ class Database:
             conn.commit()
 
     def delete_account(self, account_id: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM accounts WHERE id=?", (account_id,))
             conn.commit()
 
     # ----- Categories -----
     def get_categories(self, type_filter: str = None) -> List[Category]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             if type_filter:
@@ -874,7 +1110,7 @@ class Database:
             return [Category(**dict(row)) for row in cursor.fetchall()]
 
     def get_category_by_id(self, category_id: int) -> Optional[Category]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM categories WHERE id=?", (category_id,))
@@ -882,7 +1118,7 @@ class Database:
             return Category(**dict(row)) if row else None
 
     def add_category(self, category: Category) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "INSERT INTO categories (name, type, icon, color) VALUES (?, ?, ?, ?)",
@@ -892,13 +1128,13 @@ class Database:
             return cursor.lastrowid
 
     def delete_category(self, category_id: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM categories WHERE id=?", (category_id,))
             conn.commit()
 
     def update_category(self, category: Category):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "UPDATE categories SET name=?, type=?, icon=?, color=? WHERE id=?",
@@ -908,7 +1144,7 @@ class Database:
 
     # ----- Transactions -----
     def get_transaction_years(self) -> List[int]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT DISTINCT substr(date, 1, 4) FROM transactions WHERE date IS NOT NULL AND date != ''")
             years = [int(r[0]) for r in cursor.fetchall() if r[0] and r[0].isdigit()]
@@ -917,7 +1153,7 @@ class Database:
             return sorted(years)
 
     def get_transactions(self, account_id: int = None, start_date: str = None, end_date: str = None) -> List[Dict]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             query = """
@@ -955,12 +1191,29 @@ class Database:
                 rows.append(d)
             return rows
 
+    def _normalize_fk_id(self, value):
+        return value if value else None
+
+    def _compute_account_delta(self, cursor, account_id, amount: float, currency: str) -> float:
+        acc_cur = self.get_base_currency()
+        if account_id:
+            cursor.execute("SELECT currency FROM accounts WHERE id=?", (account_id,))
+            r = cursor.fetchone()
+            if r:
+                acc_cur = r[0]
+        return self.converter.convert(amount, currency or acc_cur, acc_cur)
+
+    def _tx_signed_delta(self, tx_type: str, delta: float) -> float:
+        return delta if tx_type == "income" else -delta
+
     def add_transaction(self, transaction: Transaction) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect(write=True) as conn:
             cursor = conn.cursor()
+            acc_id = self._normalize_fk_id(transaction.account_id)
+            cat_id = self._normalize_fk_id(transaction.category_id)
             acc_cur = self.get_base_currency()
-            if transaction.account_id:
-                cursor.execute("SELECT currency FROM accounts WHERE id=?", (transaction.account_id,))
+            if acc_id:
+                cursor.execute("SELECT currency FROM accounts WHERE id=?", (acc_id,))
                 r = cursor.fetchone()
                 if r:
                     acc_cur = r[0]
@@ -968,61 +1221,92 @@ class Database:
             rate = transaction.exchange_rate or self.converter.get_rate(cur, self.get_base_currency())
             delta = self.converter.convert(transaction.amount, cur, acc_cur)
             cursor.execute(
-                """INSERT INTO transactions (account_id, category_id, amount, type, description, date, currency, exchange_rate)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (transaction.account_id, transaction.category_id, transaction.amount,
-                 transaction.type, transaction.description, transaction.date, cur, rate)
+                """INSERT INTO transactions (account_id, category_id, amount, type, description, date, currency, exchange_rate, account_delta)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (acc_id, cat_id, transaction.amount,
+                 transaction.type, transaction.description, transaction.date, cur, rate, delta)
             )
-            account_cursor = conn.cursor()
-            if transaction.account_id:
-                op = "+" if transaction.type == "income" else "-"
-                account_cursor.execute(
-                    f"UPDATE accounts SET balance = balance {op} ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                    (delta, transaction.account_id)
+            if acc_id:
+                signed = self._tx_signed_delta(transaction.type, delta)
+                cursor.execute(
+                    "UPDATE accounts SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (signed, acc_id)
                 )
             conn.commit()
             return cursor.lastrowid
 
     def update_transaction(self, transaction: Transaction):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect(write=True) as conn:
+            conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cur = transaction.currency or self.get_base_currency()
+            cursor.execute("SELECT * FROM transactions WHERE id=?", (transaction.id,))
+            old_row = cursor.fetchone()
+            if old_row:
+                old_tx = dict(old_row)
+                old_acc_id = self._normalize_fk_id(old_tx.get("account_id"))
+                if old_acc_id:
+                    old_delta = old_tx.get("account_delta")
+                    if old_delta is None or old_delta == 0:
+                        old_delta = self._compute_account_delta(
+                            cursor, old_acc_id, old_tx.get("amount", 0), old_tx.get("currency", "")
+                        )
+                    old_signed = self._tx_signed_delta(old_tx.get("type", "expense"), old_delta)
+                    cursor.execute(
+                        "UPDATE accounts SET balance = balance - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (old_signed, old_acc_id)
+                    )
+
+            acc_id = self._normalize_fk_id(transaction.account_id)
+            cat_id = self._normalize_fk_id(transaction.category_id)
+            acc_cur = self.get_base_currency()
+            if acc_id:
+                cursor.execute("SELECT currency FROM accounts WHERE id=?", (acc_id,))
+                r = cursor.fetchone()
+                if r:
+                    acc_cur = r[0]
+            cur = transaction.currency or acc_cur
             rate = transaction.exchange_rate or self.converter.get_rate(cur, self.get_base_currency())
+            new_delta = self.converter.convert(transaction.amount, cur, acc_cur)
             cursor.execute(
-                """UPDATE transactions SET account_id=?, category_id=?, amount=?, type=?, description=?, date=?, currency=?, exchange_rate=?
+                """UPDATE transactions SET account_id=?, category_id=?, amount=?, type=?, description=?, date=?, currency=?, exchange_rate=?, account_delta=?
                    WHERE id=?""",
-                (transaction.account_id, transaction.category_id, transaction.amount,
-                 transaction.type, transaction.description, transaction.date, cur, rate, transaction.id)
+                (acc_id, cat_id, transaction.amount,
+                 transaction.type, transaction.description, transaction.date, cur, rate, new_delta, transaction.id)
             )
+            if acc_id:
+                new_signed = self._tx_signed_delta(transaction.type, new_delta)
+                cursor.execute(
+                    "UPDATE accounts SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (new_signed, acc_id)
+                )
             conn.commit()
 
     def delete_transaction(self, transaction_id: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect(write=True) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM transactions WHERE id=?", (transaction_id,))
             row = cursor.fetchone()
             if row:
                 transaction = dict(row)
-                acc_cur = self.get_base_currency()
-                if transaction.get("account_id"):
-                    cursor.execute("SELECT currency FROM accounts WHERE id=?", (transaction["account_id"],))
-                    r = cursor.fetchone()
-                    if r:
-                        acc_cur = r[0]
-                cur = transaction.get("currency") or acc_cur
-                delta = self.converter.convert(transaction["amount"], cur, acc_cur)
-                op = "-" if transaction["type"] == "income" else "+"
-                cursor.execute(
-                    f"UPDATE accounts SET balance = balance {op} ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                    (delta, transaction["account_id"])
-                )
+                acc_id = self._normalize_fk_id(transaction.get("account_id"))
+                if acc_id:
+                    delta = transaction.get("account_delta")
+                    if delta is None or delta == 0:
+                        delta = self._compute_account_delta(
+                            cursor, acc_id, transaction.get("amount", 0), transaction.get("currency", "")
+                        )
+                    signed = self._tx_signed_delta(transaction.get("type", "expense"), delta)
+                    cursor.execute(
+                        "UPDATE accounts SET balance = balance - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (signed, acc_id)
+                    )
                 cursor.execute("DELETE FROM transactions WHERE id=?", (transaction_id,))
                 conn.commit()
 
     # ----- Debts -----
     def get_debts(self) -> List[Debt]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM debts ORDER BY completed ASC, due_date ASC")
@@ -1034,7 +1318,7 @@ class Database:
             return debts
 
     def add_debt(self, debt: Debt) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """INSERT INTO debts (name, total_amount, paid_amount, interest_rate, currency, start_date, due_date, completed, debtor, note)
@@ -1047,7 +1331,7 @@ class Database:
             return cursor.lastrowid
 
     def update_debt(self, debt: Debt):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """UPDATE debts SET name=?, total_amount=?, paid_amount=?,
@@ -1059,14 +1343,14 @@ class Database:
             conn.commit()
 
     def delete_debt(self, debt_id: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM debts WHERE id=?", (debt_id,))
             conn.commit()
 
     # ----- Summaries & Stats -----
     def get_monthly_summary(self, year: int, month: int) -> Dict[str, float]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             date_pattern = f"{year}-{month:02d}%"
             cursor.execute(
@@ -1081,8 +1365,32 @@ class Database:
             expense = cursor.fetchone()[0]
             return {"income": income, "expense": expense, "net": income - expense}
 
+    def get_monthly_summary_map(self, start_date: str, end_date: str) -> Dict[str, Dict[str, Any]]:
+        """Fetch monthly income, expense, and row counts in a single SQL query."""
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """SELECT substr(date, 1, 7) AS ym,
+                          SUM(CASE WHEN type='income' THEN amount * COALESCE(exchange_rate, 1.0) ELSE 0 END) AS inc,
+                          SUM(CASE WHEN type='expense' THEN amount * COALESCE(exchange_rate, 1.0) ELSE 0 END) AS exp,
+                          COUNT(*) AS cnt
+                   FROM transactions
+                   WHERE date BETWEEN ? AND ?
+                   GROUP BY ym""",
+                (start_date, end_date),
+            )
+            out: Dict[str, Dict[str, Any]] = {}
+            for ym, inc, exp, cnt in cur.fetchall():
+                if ym:
+                    out[ym] = {
+                        "income": float(inc or 0.0),
+                        "expense": float(exp or 0.0),
+                        "count": int(cnt or 0),
+                    }
+            return out
+
     def get_month_transaction_count(self, year: int, month: int) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*) FROM transactions WHERE date LIKE ?",
@@ -1091,7 +1399,7 @@ class Database:
             return int(cur.fetchone()[0])
 
     def get_category_stats(self, start_date: str, end_date: str, type_filter: str = "expense") -> List[Dict]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(
@@ -1106,7 +1414,7 @@ class Database:
             return [dict(row) for row in cursor.fetchall()]
 
     def get_total_balance(self) -> Dict[str, float]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COALESCE(SUM(balance), 0) FROM accounts")
             total = cursor.fetchone()[0]
@@ -1122,9 +1430,68 @@ ENC_NAME = "finance.db.enc"
 META_NAME = "finance.db.meta"
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-CLIENT_SECRET_PATH = os.path.join(_HERE, "client_secret.json")
-TOKEN_PATH = os.path.join(_HERE, "drive_token.json")
-STATE_PATH = os.path.join(_HERE, "drive_state.json")
+
+
+def _app_data_dir() -> str:
+    """Return a user-private application data directory for OAuth tokens and sync state."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        path = os.path.join(base, "PersonalFinanceManager")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+        path = os.path.join(base, "personal-finance-manager")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        return path
+    except Exception:
+        return _HERE
+
+
+_DATA_DIR = _app_data_dir()
+CLIENT_SECRET_PATH = (
+    os.path.join(_DATA_DIR, "client_secret.json")
+    if os.path.exists(os.path.join(_DATA_DIR, "client_secret.json"))
+    else os.path.join(_HERE, "client_secret.json")
+)
+TOKEN_PATH = os.path.join(_DATA_DIR, "drive_token.json")
+STATE_PATH = os.path.join(_DATA_DIR, "drive_state.json")
+_KEYRING_SERVICE = "PersonalFinanceManager"
+_KEYRING_USER = "google_drive_oauth_token"
+
+
+def _has_keyring() -> bool:
+    return importlib.util.find_spec("keyring") is not None
+
+
+def _write_token_json(token_json: str):
+    if _has_keyring():
+        try:
+            import keyring
+            keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER, token_json)
+            if os.path.exists(TOKEN_PATH):
+                secure_delete(TOKEN_PATH)
+            return
+        except Exception:
+            pass
+    _atomic_write_bytes(TOKEN_PATH, token_json.encode("utf-8"), restrict_mode=True)
+
+
+def _read_token_json() -> Optional[str]:
+    if _has_keyring():
+        try:
+            import keyring
+            val = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER)
+            if val:
+                return val
+        except Exception:
+            pass
+    if os.path.exists(TOKEN_PATH):
+        try:
+            with open(TOKEN_PATH, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return None
+    return None
 
 _GOOGLE_PACKAGES = ("googleapiclient", "google_auth_oauthlib", "google.auth")
 _HAS_GOOGLE = None
@@ -1152,8 +1519,7 @@ def _load_state() -> dict:
 
 
 def _save_state(state: dict):
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f)
+    _atomic_write_bytes(STATE_PATH, json.dumps(state).encode("utf-8"), restrict_mode=True)
 
 
 def get_last_synced_at() -> str | None:
@@ -1213,11 +1579,13 @@ def is_available() -> bool:
 
 
 def is_authenticated() -> bool:
-    if not _has_google() or not os.path.exists(TOKEN_PATH):
+    if not _has_google():
+        return False
+    raw = _read_token_json()
+    if not raw:
         return False
     try:
-        with open(TOKEN_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(raw)
     except Exception:
         return False
     if not data.get("token") and not data.get("refresh_token"):
@@ -1237,9 +1605,15 @@ def is_authenticated() -> bool:
 def _clear_token():
     global _SERVICE
     _SERVICE = None
+    if _has_keyring():
+        try:
+            import keyring
+            keyring.delete_password(_KEYRING_SERVICE, _KEYRING_USER)
+        except Exception:
+            pass
     if os.path.exists(TOKEN_PATH):
         try:
-            os.remove(TOKEN_PATH)
+            secure_delete(TOKEN_PATH)
         except Exception:
             pass
 
@@ -1266,8 +1640,9 @@ def authenticate() -> bool:
 
     creds = None
     try:
-        if os.path.exists(TOKEN_PATH):
-            creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+        raw = _read_token_json()
+        if raw:
+            creds = Credentials.from_authorized_user_info(json.loads(raw), SCOPES)
     except Exception:
         creds = None
 
@@ -1283,8 +1658,7 @@ def authenticate() -> bool:
     if creds is None:
         flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_PATH, SCOPES)
         creds = flow.run_local_server(port=0)
-    with open(TOKEN_PATH, "w", encoding="utf-8") as f:
-        f.write(creds.to_json())
+    _write_token_json(creds.to_json())
     return True
 
 
@@ -1299,38 +1673,36 @@ def _get_service():
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
 
-    if not os.path.exists(TOKEN_PATH):
+    raw = _read_token_json()
+    if not raw:
         authenticate()
-    creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+        raw = _read_token_json()
+    creds = Credentials.from_authorized_user_info(json.loads(raw), SCOPES)
     if creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
+            _write_token_json(creds.to_json())
         except Exception:
             authenticate()
-            creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+            raw = _read_token_json()
+            creds = Credentials.from_authorized_user_info(json.loads(raw), SCOPES)
     if not creds.valid:
         authenticate()
-        creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+        raw = _read_token_json()
+        creds = Credentials.from_authorized_user_info(json.loads(raw), SCOPES)
     _SERVICE = build("drive", "v3", credentials=creds)
     return _SERVICE
 
 
 def _clean_snapshot(db_path: str, snapshot_path: str):
-    """Export a consistent, checkpointed copy of the live database."""
-    con = sqlite3.connect(db_path)
+    """Export a consistent copy of the database using SQLite's safe backup API."""
+    src = sqlite3.connect(db_path)
+    dst = sqlite3.connect(snapshot_path)
     try:
-        try:
-            con.execute("PRAGMA wal_checkpoint(FULL)")
-        except Exception:
-            pass
-        try:
-            con.execute(f"VACUUM INTO '{snapshot_path}'")
-            return
-        except Exception:
-            pass
+        src.backup(dst)
     finally:
-        con.close()
-    shutil.copyfile(db_path, snapshot_path)
+        dst.close()
+        src.close()
 
 
 def _upload_file(service, local_path: str, name: str, file_id: str | None) -> str:
@@ -1388,7 +1760,9 @@ def remote_meta() -> dict | None:
 
 
 def upload(db, device: str | None = None) -> str:
-    """Encrypt the current DB and upload both files to Drive. Returns updated_at."""
+    """Encrypt the current DB in memory (no plaintext temp file) and upload both files to Drive."""
+    if not db.crypto_key:
+        raise RuntimeError("Please enable database encryption in Settings before uploading to Google Drive.")
     if not is_authenticated():
         authenticate()
     service = _get_service()
@@ -1397,34 +1771,33 @@ def upload(db, device: str | None = None) -> str:
     enc_file = enc_path(db_path)
     meta_file = meta_path(db_path)
 
-    snapshot = STATE_PATH + ".snapshot.tmp"
-    try:
-        _clean_snapshot(db_path, snapshot)
-        with open(snapshot, "rb") as f:
-            plaintext = f.read()
-        encrypt_file(snapshot, enc_file, db.crypto_key)
+    plaintext = db.export_bytes()
+    meta = load_meta(db_path)
+    if meta.get("_meta_error"):
+        raise RuntimeError(meta["_meta_error"])
+    aad = db._get_aad(meta) if hasattr(db, "_get_aad") else None
+    blob = encrypt_bytes(plaintext, db.crypto_key, aad=aad)
+    _atomic_write_bytes(enc_file, blob, restrict_mode=True)
 
-        updated_at = utc_now_iso()
-        meta = load_meta(db_path)
-        meta = update_meta_sync_info(
-            meta, updated_at=updated_at,
-            device=device or device_name(), plaintext_data=plaintext
-        )
-        save_meta(db_path, meta)
+    updated_at = utc_now_iso()
+    meta = update_meta_sync_info(
+        meta, updated_at=updated_at,
+        device=device or device_name(), ciphertext_data=blob
+    )
+    save_meta(db_path, meta)
 
-        state = _load_state()
-        state["enc_file_id"] = _upload_file(service, enc_file, ENC_NAME, state.get("enc_file_id"))
-        state["meta_file_id"] = _upload_file(service, meta_file, META_NAME, state.get("meta_file_id"))
-        state["last_synced_at"] = updated_at
-        _save_state(state)
-        return updated_at
-    finally:
-        if os.path.exists(snapshot):
-            secure_delete(snapshot)
+    state = _load_state()
+    state["enc_file_id"] = _upload_file(service, enc_file, ENC_NAME, state.get("enc_file_id"))
+    state["meta_file_id"] = _upload_file(service, meta_file, META_NAME, state.get("meta_file_id"))
+    state["last_synced_at"] = updated_at
+    _save_state(state)
+    return updated_at
 
 
 def download(db) -> dict:
-    """Download remote ciphertext, decrypt it over the local DB, return remote meta."""
+    """Download remote ciphertext, decrypt in memory, verify integrity, and load into DB."""
+    if not db.crypto_key:
+        raise RuntimeError("Please enable database encryption in Settings before downloading from Google Drive.")
     if not is_authenticated():
         authenticate()
     service = _get_service()
@@ -1455,13 +1828,22 @@ def download(db) -> dict:
         with open(tmp_meta, "r", encoding="utf-8") as f:
             meta = json.load(f)
 
-        if not check_verifier(db.crypto_key, meta.get("verifier", "")):
+        aad = _build_aad(meta.get("salt", ""), meta.get("schema_version", SCHEMA_VERSION)) if meta.get("aad_version") == AAD_VERSION else None
+        if not check_verifier(db.crypto_key, meta.get("verifier", ""), aad=aad):
             raise ValueError(
                 "Decryption failed: the master password on this device does not "
                 "match the one used to encrypt the cloud copy (or the file is corrupt)."
             )
 
-        decrypt_file(tmp_enc, db.db_path, db.crypto_key)
+        with open(tmp_enc, "rb") as f:
+            blob = f.read()
+        expected_sha = meta.get("enc_sha256")
+        if expected_sha and ciphertext_sha256(blob) != expected_sha:
+            raise ValueError("Cloud backup integrity check failed (SHA-256 mismatch).")
+
+        plaintext = decrypt_bytes(blob, db.crypto_key, aad=aad)
+        save_meta(db.db_path, meta)
+        db.load_encrypted_bytes(plaintext)
 
         state = _load_state()
         state["last_synced_at"] = meta.get("updated_at")

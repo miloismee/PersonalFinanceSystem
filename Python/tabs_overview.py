@@ -2,17 +2,22 @@
 
 from calendar import monthrange
 from datetime import date, datetime
+import base64
+import html
+import io
+import statistics
 
 from PySide6.QtCore import QDate, QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDateEdit, QDialog, QDoubleSpinBox,
-    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget,
+    QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QTextBrowser,
+    QVBoxLayout, QWidget,
 )
 
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import FancyBboxPatch, Patch, PathPatch
 from matplotlib.path import Path as MplPath
@@ -146,33 +151,23 @@ class ChartsTab(QWidget):
         self.end_date.dateChanged.connect(self.on_range_changed)
         self.period_combo.currentIndexChanged.connect(self.refresh)
 
-        self.net_fig = Figure(figsize=(8, 3.5), dpi=100)
+        self.net_fig = Figure(figsize=(8, 3.8), dpi=100)
         self.net_fig.set_facecolor("white")
         self.net_canvas = MplCanvas(self.net_fig)
         self.net_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.net_canvas.setFixedHeight(350)
+        self.net_canvas.setFixedHeight(380)
 
-        self.ie_fig = Figure(figsize=(8, 3.5), dpi=100)
-        self.ie_fig.set_facecolor("white")
-        self.ie_canvas = MplCanvas(self.ie_fig)
-        self.ie_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.ie_canvas.setFixedHeight(350)
+        self.ie_bal_fig = Figure(figsize=(8, 3.8), dpi=100)
+        self.ie_bal_fig.set_facecolor("white")
+        self.ie_bal_canvas = MplCanvas(self.ie_bal_fig)
+        self.ie_bal_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.ie_bal_canvas.setFixedHeight(380)
 
-        self.bal_fig = Figure(figsize=(8, 3.5), dpi=100)
-        self.bal_fig.set_facecolor("white")
-        self.bal_canvas = MplCanvas(self.bal_fig)
-        self.bal_canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.bal_canvas.setFixedHeight(350)
-
-        self._build_debt_info_card()
-
-        grid = QGridLayout()
-        grid.setSpacing(8)
-        grid.addWidget(self._chart_card("Assets & Liabilities Trend", self.net_canvas), 0, 0)
-        grid.addWidget(self.debt_info_card, 0, 1)
-        grid.addWidget(self._chart_card("Income vs Expense", self.ie_canvas), 1, 0)
-        grid.addWidget(self._chart_card("Balance (Income - Expense)", self.bal_canvas), 1, 1)
-        layout.addLayout(grid)
+        charts_row = QHBoxLayout()
+        charts_row.setSpacing(8)
+        charts_row.addWidget(self._chart_card("Assets & Liabilities Trend", self.net_canvas), 1)
+        charts_row.addWidget(self._chart_card("Income vs Expense", self.ie_bal_canvas), 1)
+        layout.addLayout(charts_row)
 
         table_card = QFrame()
         table_card.setStyleSheet(CARD_STYLE)
@@ -208,8 +203,6 @@ class ChartsTab(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll)
 
-        self.refresh()
-
     def _chart_card(self, title, canvas):
         card = QFrame()
         card.setStyleSheet(CARD_STYLE)
@@ -222,51 +215,6 @@ class ChartsTab(QWidget):
         v.addWidget(lbl)
         v.addWidget(canvas)
         return card
-
-    def _build_debt_info_card(self):
-        self.debt_info_card = QFrame()
-        self.debt_info_card.setStyleSheet(CARD_STYLE)
-        di = QVBoxLayout(self.debt_info_card)
-        di.setContentsMargins(12, 10, 12, 10)
-        di.setSpacing(4)
-        di_title = QLabel("Upcoming Debt & Credit Due Dates")
-        _set_cjk_font(di_title)
-        di_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #7f8c8d;")
-        di.addWidget(di_title)
-        self.debt_info_list = QLabel("No upcoming due dates")
-        _set_cjk_font(self.debt_info_list)
-        self.debt_info_list.setStyleSheet("font-size: 12px; color: #2c3e50;")
-        self.debt_info_list.setWordWrap(True)
-        self.debt_info_list.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        di.addWidget(self.debt_info_list)
-
-    def _refresh_info_cards(self):
-        symbol = currency_symbol(self.db.get_base_currency())
-        today = datetime.now().strftime("%Y-%m-%d")
-        debts = [
-            d for d in self.db.get_debts()
-            if not getattr(d, "completed", False) and d.due_date
-        ]
-        debts.sort(key=lambda d: d.due_date)
-        if not debts:
-            self.debt_info_list.setText("No upcoming due dates")
-            return
-        lines = []
-        for d in debts[:6]:
-            party = getattr(d, "debtor", "me")
-            overdue = d.due_date < today and party == "me"
-            if party == "other":
-                color, tag = "#27ae60", " (owed)"
-            elif overdue:
-                color, tag = "#e74c3c", ""
-            else:
-                color, tag = "#2c3e50", ""
-            remaining = d.total_amount - d.paid_amount
-            lines.append(
-                f'<font color="{color}">• {d.name}{tag}: {d.due_date}</font>'
-                f'  <font color="#95a5a6">({symbol}{remaining:,.0f} left)</font>'
-            )
-        self.debt_info_list.setText("<br>".join(lines))
 
     def _load_dates(self):
         saved_start = self.db.get_setting("dash_start_date")
@@ -315,18 +263,23 @@ class ChartsTab(QWidget):
         period = self.period_combo.currentData() or "month"
 
         assets, liabilities = compute_net_totals(self.db, self.converter)
-        self._refresh_info_cards()
         today = datetime.now().strftime("%Y-%m-%d")
         self.db.upsert_net_worth(today, assets, liabilities)
 
-        self.draw_assets_liabilities(start, end, period, assets, liabilities)
-        self.draw_income_expense(start, end, period)
-        self.draw_balance(start, end, period)
-        self._fill_summary_table(start, end, period)
-
-    def _fill_summary_table(self, start: date, end: date, period: str):
         labels, keys = self._iter_periods(start, end, period)
         incomes, expenses = self._income_expense_for_periods(keys)
+
+        self.draw_assets_liabilities(start, end, period, assets, liabilities, labels=labels)
+        self.draw_income_expense_balance(labels, incomes, expenses)
+        self._fill_summary_table(start, end, period, labels=labels, incomes=incomes, expenses=expenses,
+                                 live_assets=assets, live_liabilities=liabilities)
+
+    def _fill_summary_table(self, start: date, end: date, period: str,
+                            labels=None, incomes=None, expenses=None,
+                            live_assets=None, live_liabilities=None):
+        if labels is None or incomes is None or expenses is None:
+            labels, keys = self._iter_periods(start, end, period)
+            incomes, expenses = self._income_expense_for_periods(keys)
         balances = [
             (inc - exp) if (inc is not None and exp is not None) else None
             for inc, exp in zip(incomes, expenses)
@@ -347,8 +300,10 @@ class ChartsTab(QWidget):
         symbol = currency_symbol(self.db.get_base_currency())
         now = datetime.now()
         current_label = str(now.year) if period == "year" else now.strftime("%Y-%m")
-        live_assets, live_liabilities = compute_net_totals(self.db, self.converter)
+        if live_assets is None or live_liabilities is None:
+            live_assets, live_liabilities = compute_net_totals(self.db, self.converter)
         self._filling = True
+        self.summary_table.setUpdatesEnabled(False)
         row_height = 32
         self.summary_table.setRowCount(len(labels))
 
@@ -378,10 +333,10 @@ class ChartsTab(QWidget):
                 al_item.setFlags(al_item.flags() | Qt.ItemIsEditable)
             self.summary_table.setItem(i, 4, al_item)
 
-        self._filling = False
-
         for i in range(len(labels)):
             self.summary_table.setRowHeight(i, row_height)
+        self._filling = False
+        self.summary_table.setUpdatesEnabled(True)
         header_h = self.summary_table.horizontalHeader().height()
         self.summary_table.setMinimumHeight(header_h + len(labels) * row_height + 8)
 
@@ -437,11 +392,13 @@ class ChartsTab(QWidget):
 
     def draw_assets_liabilities(self, start: date, end: date, period: str,
                                 live_assets: float | None = None,
-                                live_liabilities: float | None = None):
+                                live_liabilities: float | None = None,
+                                labels=None):
         self.net_fig.clear()
         ax = self.net_fig.add_subplot(111)
 
-        labels, _ = self._iter_periods(start, end, period)
+        if labels is None:
+            labels, _ = self._iter_periods(start, end, period)
         full_history = self.db.get_net_worth_history()
         key_len = 4 if period == "year" else 7
         by_period = {h["date"][:key_len]: h for h in full_history}
@@ -501,105 +458,81 @@ class ChartsTab(QWidget):
         return labels, keys
 
     def _income_expense_for_periods(self, keys):
+        if not keys:
+            return [], []
+        if keys[0][0] == "year":
+            years = [k[1] for k in keys]
+            start_s = f"{min(years)}-01-01"
+            end_s = f"{max(years)}-12-31"
+        else:
+            start_s = f"{keys[0][1]}-{keys[0][2]:02d}-01"
+            end_y, end_m = keys[-1][1], keys[-1][2]
+            end_s = f"{end_y}-{end_m:02d}-{monthrange(end_y, end_m)[1]:02d}"
+        by_ym = self.db.get_monthly_summary_map(start_s, end_s)
+
         incomes, expenses = [], []
         for key in keys:
             if key[0] == "year":
                 _, y = key
-                total_in, total_ex, any_data = 0.0, 0.0, False
+                total_in = total_ex = 0.0
+                any_data = False
                 for m in range(1, 13):
-                    if self.db.get_month_transaction_count(y, m) > 0:
+                    entry = by_ym.get(f"{y}-{m:02d}")
+                    if entry and entry["count"] > 0:
                         any_data = True
-                    s = self.db.get_monthly_summary(y, m)
-                    total_in += s["income"]
-                    total_ex += s["expense"]
+                        total_in += entry["income"]
+                        total_ex += entry["expense"]
                 incomes.append(total_in if any_data else None)
                 expenses.append(total_ex if any_data else None)
             else:
                 _, y, m = key
-                if self.db.get_month_transaction_count(y, m) > 0:
-                    s = self.db.get_monthly_summary(y, m)
-                    incomes.append(s["income"])
-                    expenses.append(s["expense"])
+                entry = by_ym.get(f"{y}-{m:02d}")
+                if entry and entry["count"] > 0:
+                    incomes.append(entry["income"])
+                    expenses.append(entry["expense"])
                 else:
                     incomes.append(None)
                     expenses.append(None)
         return incomes, expenses
 
-    def draw_income_expense(self, start: date, end: date, period: str):
-        self.ie_fig.clear()
-        ax = self.ie_fig.add_subplot(111)
-
-        labels, keys = self._iter_periods(start, end, period)
-        incomes, expenses = self._income_expense_for_periods(keys)
+    def draw_income_expense_balance(self, labels, incomes, expenses):
+        self.ie_bal_fig.clear()
+        ax = self.ie_bal_fig.add_subplot(111)
 
         if not any(v is not None for v in incomes + expenses):
             ax.text(0.5, 0.5, "No Data", ha="center", va="center",
                     fontsize=11, color="gray", transform=ax.transAxes)
             ax.set_xticks([])
             ax.set_yticks([])
-            self.ie_fig.tight_layout()
-            self.ie_canvas.draw()
+            self.ie_bal_fig.tight_layout()
+            self.ie_bal_canvas.draw_idle()
             return
 
-        x = range(len(labels))
-        ax.plot(x, incomes, linewidth=1.4, label="Income", color=COLOR_INCOME)
-        ax.plot(x, expenses, linewidth=1.4, label="Expense", color=COLOR_EXPENSE)
+        x = list(range(len(labels)))
+        ax.plot(x, incomes, linewidth=1.8,
+                label="Income", color=COLOR_INCOME, zorder=3)
+        ax.plot(x, expenses, linewidth=1.8,
+                label="Expense", color=COLOR_EXPENSE, zorder=3)
         if all(v is not None for v in incomes) and all(v is not None for v in expenses):
-            ax.fill_between(x, incomes, alpha=0.08, color=COLOR_INCOME)
-            ax.fill_between(x, expenses, alpha=0.08, color=COLOR_EXPENSE)
+            ax.fill_between(x, incomes, alpha=0.08, color=COLOR_INCOME, zorder=2)
+            ax.fill_between(x, expenses, alpha=0.08, color=COLOR_EXPENSE, zorder=2)
 
         _simplify_xticks(ax, labels, rotation=30)
-        ax.set_ylabel(self.db.get_base_currency(), fontsize=9)
-        ax.legend(fontsize=9, loc="upper left")
+        base = self.db.get_base_currency()
+        ax.set_ylabel(base, fontsize=9)
         ax.grid(axis="y", alpha=0.3)
         ax.tick_params(labelsize=8)
         ax.yaxis.set_major_locator(MaxNLocator(6))
         _plain_axis(ax)
-        sym = currency_symbol(self.db.get_base_currency())
-        enable_line_hover(self.ie_canvas, self.ie_fig, ax, labels, [
+        ax.legend(fontsize=8, loc="upper left")
+
+        sym = currency_symbol(base)
+        enable_line_hover(self.ie_bal_canvas, self.ie_bal_fig, ax, labels, [
             {"label": "Income", "values": incomes, "color": COLOR_INCOME},
             {"label": "Expense", "values": expenses, "color": COLOR_EXPENSE},
         ], sym)
-        self.ie_fig.tight_layout()
-        self.ie_canvas.draw()
-
-    def draw_balance(self, start: date, end: date, period: str):
-        self.bal_fig.clear()
-        ax = self.bal_fig.add_subplot(111)
-
-        labels, keys = self._iter_periods(start, end, period)
-        incomes, expenses = self._income_expense_for_periods(keys)
-        balances = [
-            (inc - exp) if (inc is not None and exp is not None) else None
-            for inc, exp in zip(incomes, expenses)
-        ]
-
-        if not any(v is not None for v in balances):
-            ax.text(0.5, 0.5, "No Data", ha="center", va="center",
-                    fontsize=11, color="gray", transform=ax.transAxes)
-            ax.set_xticks([])
-            ax.set_yticks([])
-            self.bal_fig.tight_layout()
-            self.bal_canvas.draw()
-            return
-
-        x = range(len(labels))
-        ax.plot(x, balances, color=COLOR_BALANCE, linewidth=1.6, label="Balance")
-        ax.axhline(y=0, color="#7f8c8d", linewidth=0.8, linestyle="--")
-
-        _simplify_xticks(ax, labels, rotation=30)
-        ax.set_ylabel(self.db.get_base_currency(), fontsize=9)
-        ax.grid(axis="y", alpha=0.3)
-        ax.tick_params(labelsize=8)
-        ax.yaxis.set_major_locator(MaxNLocator(6))
-        ax.legend(fontsize=9, loc="upper left")
-        _plain_axis(ax)
-        sym = currency_symbol(self.db.get_base_currency())
-        enable_line_hover(self.bal_canvas, self.bal_fig, ax, labels, [
-            {"label": "Balance", "values": balances, "color": COLOR_BALANCE},
-        ], sym)
-        self.bal_fig.tight_layout()
-        self.bal_canvas.draw()
+        self.ie_bal_fig.tight_layout()
+        self.ie_bal_canvas.draw_idle()
 
 
 # ==========================================================================
@@ -1342,7 +1275,6 @@ class BudgetTab(QWidget):
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
-        self.refresh()
 
     @staticmethod
     def _card(widget):
@@ -1394,6 +1326,7 @@ class BudgetTab(QWidget):
         else:
             ids.discard(aid)
         self.db.set_budget_account_ids(ids)
+        self._populate_available()
         self._update_summary()
 
     def _populate_available(self):
@@ -1404,23 +1337,29 @@ class BudgetTab(QWidget):
             self.db.set_budget_account_ids(selected)
         base = self.db.get_base_currency()
         self._filling = True
+        self.available_list.setUpdatesEnabled(False)
         self.available_list.clear()
+        entries = []
         for a in accounts:
             converted = self.converter.convert(a.balance, a.currency, base)
             sym = currency_symbol(a.currency)
-            item = QListWidgetItem(
-                f"{a.name}  [{a.account_type}]  {sym}{a.balance:,.2f}  →  {currency_symbol(base)}{converted:,.2f}"
-            )
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if a.id in selected else Qt.CheckState.Unchecked)
-            item.setData(Qt.ItemDataRole.UserRole, a.id)
-            self.available_list.addItem(item)
+            text = f"{a.name}  [{a.account_type}]  {sym}{a.balance:,.2f}  →  {currency_symbol(base)}{converted:,.2f}"
+            entries.append((a.id in selected, text, a.id))
         recv = self._total_receivable(base)
-        recv_item = QListWidgetItem(f"Receivable (owed to me)   {currency_symbol(base)}{recv:,.2f}")
-        recv_item.setFlags(recv_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-        recv_item.setCheckState(Qt.CheckState.Checked if RECEIVABLE_ID in selected else Qt.CheckState.Unchecked)
-        recv_item.setData(Qt.ItemDataRole.UserRole, RECEIVABLE_ID)
-        self.available_list.addItem(recv_item)
+        entries.append((
+            RECEIVABLE_ID in selected,
+            f"Receivable (owed to me)   {currency_symbol(base)}{recv:,.2f}",
+            RECEIVABLE_ID,
+        ))
+        # Sort selected (checked) accounts to the top, preserving relative order within each group
+        entries.sort(key=lambda e: 0 if e[0] else 1)
+        for is_checked, text, uid in entries:
+            item = QListWidgetItem(text)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, uid)
+            self.available_list.addItem(item)
+        self.available_list.setUpdatesEnabled(True)
         self._filling = False
 
     def _total_receivable(self, base):
@@ -1485,6 +1424,7 @@ class BudgetTab(QWidget):
         self._funds = self.db.get_funds()
         funds = self._sort_funds(self._funds)
         cats_by_id = {c.id: c for c in self.db.get_categories("expense")}
+        self.funds_table.setUpdatesEnabled(False)
         self.funds_table.setSortingEnabled(False)
         self.funds_table.setRowCount(len(funds))
         sym = currency_symbol(self.db.get_base_currency())
@@ -1510,6 +1450,7 @@ class BudgetTab(QWidget):
             h.addWidget(del_btn)
             self.funds_table.setCellWidget(i, 4, widget)
             self.funds_table.setRowHeight(i, _ROW_H)
+        self.funds_table.setUpdatesEnabled(True)
         self.funds_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         header_h = self.funds_table.horizontalHeader().height()
         self.funds_table.setMinimumHeight(header_h + max(1, len(funds)) * _ROW_H + 8)
@@ -1896,3 +1837,1212 @@ class BudgetTab(QWidget):
         self._populate_funds()
         self._update_summary()
         self._recompute_and_draw()
+
+# ==========================================================================
+# Annual Financial Report Tab (Clean Executive Multi-Dimensional Analytics v3)
+# ==========================================================================
+
+class ReportTab(QWidget):
+    def __init__(self, db):
+        super().__init__()
+        self.db = db
+        self.converter = CurrencyConverter()
+        self._last_data = None
+        self._last_html_preview = ""
+        self._last_charts = {}
+        self._last_vp_w = 0
+        self.setup_ui()
+
+    def setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        header_row = QHBoxLayout()
+        header = QLabel("Annual Financial Report")
+        _set_cjk_font(header)
+        header.setStyleSheet("font-size: 18px; font-weight: bold; color: #0f172a;")
+        header_row.addWidget(header)
+        header_row.addStretch()
+        layout.addLayout(header_row)
+
+        ctrl_card = QFrame()
+        ctrl_card.setStyleSheet(CARD_STYLE)
+        ctrl = QHBoxLayout(ctrl_card)
+        ctrl.setContentsMargins(10, 6, 10, 6)
+        ctrl.setSpacing(8)
+
+        ylbl = QLabel("Year:")
+        _set_cjk_font(ylbl)
+        ctrl.addWidget(ylbl)
+
+        self.year_combo = QComboBox()
+        _set_cjk_font(self.year_combo)
+        self.year_combo.setMinimumWidth(92)
+        self._sync_year_combo()
+        self.year_combo.currentIndexChanged.connect(self.refresh)
+        ctrl.addWidget(self.year_combo)
+
+        gen_btn = QPushButton("Generate Report")
+        gen_btn.setStyleSheet(
+            "QPushButton { background-color: #1e3a5f; color: white; border: none; padding: 5px 14px; border-radius: 5px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #152b47; }"
+        )
+        gen_btn.clicked.connect(self.refresh)
+        ctrl.addWidget(gen_btn)
+
+        export_pdf_btn = QPushButton("Export PDF")
+        export_pdf_btn.setStyleSheet(
+            "QPushButton { background-color: #0f766e; color: white; border: none; padding: 5px 14px; border-radius: 5px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #115e59; }"
+        )
+        export_pdf_btn.clicked.connect(self.export_pdf)
+        ctrl.addWidget(export_pdf_btn)
+
+        ctrl.addStretch()
+        layout.addWidget(ctrl_card)
+
+        self.preview = QTextBrowser()
+        self.preview.setOpenExternalLinks(True)
+        self.preview.setStyleSheet(
+            "QTextBrowser { background-color: #f8fafc; border: 1px solid #d5dce4; border-radius: 6px; padding: 4px; }"
+        )
+        layout.addWidget(self.preview, 1)
+
+    def _sync_year_combo(self):
+        prev_year = self.year_combo.currentData()
+        self.year_combo.blockSignals(True)
+        self.year_combo.clear()
+        years = sorted(set(self.db.get_transaction_years() or [datetime.now().year]), reverse=True)
+        for y in years:
+            self.year_combo.addItem(str(y), int(y))
+        idx = self.year_combo.findData(prev_year) if prev_year is not None else 0
+        self.year_combo.setCurrentIndex(max(0, idx))
+        self.year_combo.blockSignals(False)
+
+    # ---- Formatting helpers ----
+    def _conv(self, amount, currency, base):
+        if currency == base:
+            return float(amount)
+        try:
+            return float(self.converter.convert(float(amount), currency, base))
+        except Exception:
+            return float(amount)
+
+    @staticmethod
+    def _fmt_yoy_badge(cur, prev, invert=False):
+        diff = cur - prev
+        if abs(prev) > 1e-9:
+            pct = diff / abs(prev) * 100.0
+            text = f"{pct:+.1f}%"
+        elif abs(diff) > 1e-9:
+            text = "new"
+        else:
+            text = "0.0%"
+        good = (diff <= 0) if invert else (diff >= 0)
+        bg = "#dcfce7" if good else "#fee2e2"
+        fg = "#166534" if good else "#991b1b"
+        return (
+            f'<span style="background-color:{bg};color:{fg};padding:1px 5px;'
+            f'font-size:9px;font-weight:bold;">{html.escape(text)}</span>'
+        )
+
+    @staticmethod
+    def _fmt_yoy_cell(cur, prev, sym, invert=False):
+        diff = cur - prev
+        sign = "+" if diff >= 0 else "-"
+        if abs(prev) > 1e-9:
+            pct = diff / abs(prev) * 100.0
+            text = f"{sign}{sym}{abs(diff):,.0f} ({pct:+.1f}%)"
+        elif abs(diff) > 1e-9:
+            text = f"{sign}{sym}{abs(diff):,.0f} (new)"
+        else:
+            text = "0 (0.0%)"
+        good = (diff <= 0) if invert else (diff >= 0)
+        color = "#15803d" if good else "#b91c1c"
+        return f'<span style="color:{color};font-weight:bold;">{html.escape(text)}</span>'
+
+    # ---- Data computation ----
+    def _year_summary(self, year, base):
+        txs = self.db.get_transactions(start_date=f"{year}-01-01", end_date=f"{year}-12-31")
+        inc = 0.0
+        exp = 0.0
+        inc_by_cat = {}
+        exp_by_cat = {}
+        monthly = {m: {"income": 0.0, "expense": 0.0} for m in range(1, 13)}
+        fx_tx_volume = {}
+        count = 0
+
+        for t in txs:
+            amt_raw = float(t["amount"])
+            cur_code = t.get("currency") or base
+            amt = self._conv(amt_raw, cur_code, base)
+            tp = t["type"]
+            cat_name = strip_emoji(t.get("category_name") or "Uncategorized") or "Uncategorized"
+            try:
+                m = int(str(t["date"])[5:7])
+            except Exception:
+                m = 0
+            count += 1
+            if cur_code != base:
+                fx_tx_volume[cur_code] = fx_tx_volume.get(cur_code, 0.0) + abs(amt_raw)
+            if tp == "income":
+                inc += amt
+                inc_by_cat[cat_name] = inc_by_cat.get(cat_name, 0.0) + amt
+                if 1 <= m <= 12:
+                    monthly[m]["income"] += amt
+            elif tp == "expense":
+                exp += amt
+                exp_by_cat[cat_name] = exp_by_cat.get(cat_name, 0.0) + amt
+                if 1 <= m <= 12:
+                    monthly[m]["expense"] += amt
+
+        net = inc - exp
+        savings_rate = (net / inc * 100.0) if inc > 0 else 0.0
+        expense_ratio = (exp / inc * 100.0) if inc > 0 else (100.0 if exp > 0 else 0.0)
+
+        active_months = [m for m in range(1, 13) if monthly[m]["income"] > 0 or monthly[m]["expense"] > 0]
+        n_active = max(1, len(active_months))
+        avg_inc = inc / n_active
+        avg_exp = exp / n_active
+
+        inc_series = [monthly[m]["income"] for m in active_months] if active_months else [0.0]
+        exp_series = [monthly[m]["expense"] for m in active_months] if active_months else [0.0]
+        inc_cv = (statistics.pstdev(inc_series) / avg_inc * 100.0) if len(inc_series) >= 2 and avg_inc > 0 else 0.0
+        exp_cv = (statistics.pstdev(exp_series) / avg_exp * 100.0) if len(exp_series) >= 2 and avg_exp > 0 else 0.0
+
+        inc_sorted = sorted(inc_by_cat.items(), key=lambda x: x[1], reverse=True)
+        exp_sorted = sorted(exp_by_cat.items(), key=lambda x: x[1], reverse=True)
+        top1_inc_share = (inc_sorted[0][1] / inc * 100.0) if inc > 0 and inc_sorted else 0.0
+        top3_exp_share = (sum(v for _, v in exp_sorted[:3]) / exp * 100.0) if exp > 0 and exp_sorted else 0.0
+
+        best_month = max(active_months, key=lambda m: monthly[m]["income"] - monthly[m]["expense"]) if active_months else None
+        worst_month = min(active_months, key=lambda m: monthly[m]["income"] - monthly[m]["expense"]) if active_months else None
+
+        return {
+            "year": year,
+            "count": count,
+            "income": inc,
+            "expense": exp,
+            "net": net,
+            "savings_rate": savings_rate,
+            "expense_ratio": expense_ratio,
+            "avg_inc": avg_inc,
+            "avg_exp": avg_exp,
+            "inc_cv": inc_cv,
+            "exp_cv": exp_cv,
+            "top1_inc_share": top1_inc_share,
+            "top3_exp_share": top3_exp_share,
+            "best_month": best_month,
+            "worst_month": worst_month,
+            "active_months": len(active_months),
+            "inc_by_cat": inc_by_cat,
+            "exp_by_cat": exp_by_cat,
+            "monthly": monthly,
+            "fx_tx_volume": fx_tx_volume,
+        }
+
+    def _compute_report_data(self, year):
+        base = self.db.get_base_currency()
+        sym = currency_symbol(base)
+        cur = self._year_summary(year, base)
+        prev = self._year_summary(year - 1, base)
+        has_prev = prev["count"] > 0
+
+        # Accounts & asset allocation (aligned with tabs_manage.py TYPE_TO_BUCKET: cash / invest / fixed)
+        accounts = self.db.get_accounts()
+        alloc = {"Cash": 0.0, "Investment": 0.0, "Fixed": 0.0, "Other": 0.0}
+        acct_debt = 0.0
+        liquid_cash = 0.0
+        fx_asset_exposure = {}
+
+        for a in accounts:
+            bal = float(a.balance)
+            cur_code = a.currency or base
+            val = self._conv(bal, cur_code, base)
+            at = (a.account_type or "cash").strip().lower()
+            if cur_code != base and val > 0:
+                fx_asset_exposure[cur_code] = fx_asset_exposure.get(cur_code, 0.0) + val
+            if val < 0:
+                acct_debt += abs(val)
+            else:
+                if at in ("invest", "investment", "stock", "brokerage", "etf", "fund", "crypto"):
+                    alloc["Investment"] += val
+                elif at in ("fixed", "property", "asset", "real estate"):
+                    alloc["Fixed"] += val
+                elif at in ("cash", "bank", "checking", "savings"):
+                    alloc["Cash"] += val
+                    liquid_cash += val
+                else:
+                    # Match tabs_manage.py default bucket fallback ("cash")
+                    alloc["Cash"] += val
+                    liquid_cash += val
+
+        # Debts: stock, maturity buckets, estimated DSR & interest rate shock
+        debts = self.db.get_debts()
+        debt_owe = 0.0
+        debt_recv = 0.0
+        weighted_rate_num = 0.0
+        annual_interest = 0.0
+        est_monthly_ds = 0.0
+        high_rate_debts = []
+        maturity_buckets = {
+            "Overdue": 0.0,
+            "<= 12 mo": 0.0,
+            "1-3 yr": 0.0,
+            "> 3 yr": 0.0,
+            "No Due Date": 0.0,
+        }
+        today = datetime.now().date()
+        for d in debts:
+            if d.completed:
+                continue
+            rem = max(0.0, float(d.total_amount) - float(d.paid_amount))
+            val = self._conv(rem, d.currency or base, base)
+            rate = float(d.interest_rate or 0.0)
+            if (d.debtor or "me") == "me":
+                debt_owe += val
+                weighted_rate_num += val * rate
+                ann_i = val * rate / 100.0
+                annual_interest += ann_i
+                if rate >= 6.0 and val > 0:
+                    high_rate_debts.append((d.name, val, rate))
+
+                months_left = None
+                if d.due_date:
+                    try:
+                        due_dt = datetime.strptime(str(d.due_date)[:10], "%Y-%m-%d").date()
+                        delta_days = (due_dt - today).days
+                        if delta_days < 0:
+                            maturity_buckets["Overdue"] += val
+                        elif delta_days <= 365:
+                            maturity_buckets["<= 12 mo"] += val
+                        elif delta_days <= 365 * 3:
+                            maturity_buckets["1-3 yr"] += val
+                        else:
+                            maturity_buckets["> 3 yr"] += val
+                        months_left = max(1.0, delta_days / 30.4375)
+                    except Exception:
+                        maturity_buckets["No Due Date"] += val
+                else:
+                    maturity_buckets["No Due Date"] += val
+
+                if val > 0:
+                    if months_left is not None and months_left > 0:
+                        r_m = (rate / 100.0) / 12.0
+                        if r_m > 0:
+                            est_monthly_ds += val * (r_m * (1 + r_m) ** months_left) / (((1 + r_m) ** months_left) - 1)
+                        else:
+                            est_monthly_ds += val / months_left
+                    else:
+                        est_monthly_ds += ann_i / 12.0
+            else:
+                debt_recv += val
+
+        if debt_recv > 0:
+            alloc["Receivable"] = debt_recv
+
+        gross_assets = sum(alloc.values())
+        total_liabilities = acct_debt + debt_owe
+        current_nw = gross_assets - total_liabilities
+        weighted_avg_rate = (weighted_rate_num / debt_owe) if debt_owe > 0 else 0.0
+
+        # Ratios
+        debt_to_asset = (total_liabilities / gross_assets * 100.0) if gross_assets > 0 else 0.0
+        dti = (total_liabilities / cur["income"] * 100.0) if cur["income"] > 0 else 0.0
+        dsr = (est_monthly_ds / cur["avg_inc"] * 100.0) if cur["avg_inc"] > 0 else 0.0
+        runway_months = (liquid_cash / cur["avg_exp"]) if cur["avg_exp"] > 0 else 0.0
+        cash_share = (alloc["Cash"] / gross_assets * 100.0) if gross_assets > 0 else 0.0
+        invest_share = (alloc["Investment"] / gross_assets * 100.0) if gross_assets > 0 else 0.0
+
+        # Interest rate stress test (+1% and +2%)
+        stress_1_ann = debt_owe * 0.01
+        stress_2_ann = debt_owe * 0.02
+        stress_1_mo = stress_1_ann / 12.0
+        stress_2_mo = stress_2_ann / 12.0
+
+        # Net worth snapshots + period return & max drawdown
+        nw_hist = self.db.get_net_worth_history()
+        year_prefix = f"{year}-"
+        nw_year = [r for r in nw_hist if str(r.get("date", "")).startswith(year_prefix)]
+        nw_series = nw_year if len(nw_year) >= 2 else nw_hist[-12:]
+        nw_return_pct = None
+        nw_max_dd_pct = None
+        if len(nw_series) >= 2:
+            vals = [float(r.get("net_worth", float(r.get("assets", 0.0)) - float(r.get("liabilities", 0.0)))) for r in nw_series]
+            first_v = vals[0]
+            if abs(first_v) > 1e-9:
+                nw_return_pct = (vals[-1] - first_v) / abs(first_v) * 100.0
+            peak = vals[0]
+            max_dd = 0.0
+            for v in vals:
+                if v > peak:
+                    peak = v
+                if peak > 1e-9:
+                    dd = (v - peak) / peak * 100.0
+                    if dd < max_dd:
+                        max_dd = dd
+            nw_max_dd_pct = max_dd
+
+        # FX Disclosure
+        all_fx_codes = sorted(set(list(cur["fx_tx_volume"].keys()) + list(fx_asset_exposure.keys())))
+        fx_rows = []
+        total_fx_asset_pct = 0.0
+        for code in all_fx_codes:
+            try:
+                rate = float(self.converter.get_rate(code, base))
+            except Exception:
+                rate = None
+            asset_v = fx_asset_exposure.get(code, 0.0)
+            asset_pct = (asset_v / gross_assets * 100.0) if gross_assets > 0 else 0.0
+            total_fx_asset_pct += asset_pct
+            fx_rows.append({
+                "currency": code,
+                "rate": rate,
+                "tx_vol_raw": cur["fx_tx_volume"].get(code, 0.0),
+                "asset_base": asset_v,
+                "asset_pct": asset_pct,
+            })
+        try:
+            fx_time = self.converter.get_rate_time() or "Unavailable"
+        except Exception:
+            fx_time = "Unavailable"
+
+        # ---- Smart Multi-Dimensional Insights & Conditional Action Plan ----
+        insights = []
+        actions = []
+
+        # 1. Savings & Operating Cash Flow
+        if cur["income"] > 0:
+            if cur["savings_rate"] >= 35:
+                insights.append(f"Exceptional savings rate of {cur['savings_rate']:.1f}%, retaining {sym}{cur['net']:,.0f} in net cash flow.")
+            elif cur["savings_rate"] >= 20:
+                insights.append(f"Healthy savings rate of {cur['savings_rate']:.1f}%, retaining {sym}{cur['net']:,.0f} in net cash flow.")
+            elif cur["savings_rate"] >= 10:
+                insights.append(f"Moderate savings rate of {cur['savings_rate']:.1f}%; reaching 25% adds {sym}{(cur['income']*0.25 - cur['net']):,.0f}/yr.")
+                actions.append(("Medium", "Raise Savings Rate to 25%", f"Trim discretionary spending by {sym}{(cur['income']*0.25 - cur['net'])/max(1, cur['active_months']):,.0f}/mo or expand recurring income."))
+            elif cur["savings_rate"] >= 0:
+                insights.append(f"Thin savings margin ({cur['savings_rate']:.1f}%). Limited buffer against unexpected expenses.")
+                actions.append(("High", "Rebuild Cash Flow Buffer", f"Target ≥15% savings rate by cutting ~{sym}{max(0.0, cur['income']*0.15 - cur['net'])/max(1, cur['active_months']):,.0f}/mo."))
+            else:
+                insights.append(f"Operating deficit of {sym}{abs(cur['net']):,.0f} ({cur['savings_rate']:.1f}% savings rate).")
+                actions.append(("High", "Eliminate Operating Deficit", f"Reduce monthly outflow by ≥{sym}{abs(cur['net'])/max(1, cur['active_months']):,.0f}/mo to reach break-even."))
+
+        # 2. Liquidity & Idle Cash Efficiency
+        if cur["avg_exp"] > 0:
+            if runway_months > 18 and cash_share > 45:
+                excess_cash = max(0.0, liquid_cash - cur["avg_exp"] * 12)
+                insights.append(f"High liquidity buffer: {runway_months:.1f} months of average expenses covered in cash.")
+                actions.append(("Medium", "Deploy Excess Idle Cash", f"Cash exceeds a 12-mo cushion by ~{sym}{excess_cash:,.0f}; consider gradually allocating surplus into diversified investments or higher-yield instruments."))
+            elif runway_months >= 6:
+                insights.append(f"Liquid cash covers {runway_months:.1f} months of average expenses.")
+            elif runway_months >= 3:
+                actions.append(("Medium", "Top Up Emergency Fund", f"Cash runway is {runway_months:.1f} mo; add {sym}{(6 - runway_months)*cur['avg_exp']:,.0f} to reach a 6-month buffer."))
+            else:
+                actions.append(("High", "Build 3–6 Mo Emergency Fund", f"Current runway is only {runway_months:.1f} mo; prioritize {sym}{max(0.0, 3 - runway_months)*cur['avg_exp']:,.0f} into liquid cash."))
+
+        # 3. Asset Allocation (Cash / Invest)
+        if gross_assets > 0:
+            if invest_share >= 35 and cash_share >= 10:
+                insights.append(f"Balanced capital allocation: {invest_share:.1f}% invested, {cash_share:.1f}% liquid cash.")
+            elif invest_share < 15 and runway_months >= 6:
+                actions.append(("Low", "Build Long-Term Investment Allocation", f"Investments account for only {invest_share:.1f}% of gross assets while cash covers {runway_months:.1f} mo; review long-term compounding targets."))
+            elif cash_share < 10 and runway_months < 3:
+                actions.append(("Medium", "Increase Portfolio Liquidity", f"Cash is only {cash_share:.1f}% of gross assets; avoid forced asset sales during short-term shocks."))
+
+        # 4. Net Worth Trajectory & Drawdown
+        if nw_return_pct is not None:
+            if nw_return_pct >= 0:
+                insights.append(f"Net worth snapshot return: {nw_return_pct:+.1f}% (max drawdown {nw_max_dd_pct:.1f}%).")
+            else:
+                insights.append(f"Net worth snapshot declined {nw_return_pct:.1f}% (max drawdown {nw_max_dd_pct:.1f}%).")
+            if nw_max_dd_pct is not None and nw_max_dd_pct <= -15.0:
+                actions.append(("Medium", "Review Drawdown Exposure", f"Peak-to-trough snapshot drawdown reached {nw_max_dd_pct:.1f}%; verify concentration risk and volatility tolerance."))
+
+        # 5. Expense Concentration & YoY Category Surge
+        if cur["top3_exp_share"] > 65 and cur["expense"] > 0:
+            top3 = sorted(cur["exp_by_cat"].items(), key=lambda x: x[1], reverse=True)[:3]
+            t3_names = ", ".join(k for k, _ in top3)
+            insights.append(f"Expense concentration: top 3 categories ({t3_names}) drive {cur['top3_exp_share']:.1f}% of spending.")
+            actions.append(("Low", "Audit Top Cost Drivers", f"{t3_names} represent {cur['top3_exp_share']:.1f}% of spending — even a 10% trim saves {sym}{sum(v for _, v in top3)*0.10:,.0f}/yr."))
+
+        if has_prev and cur["exp_by_cat"]:
+            rises = []
+            for k, cv in cur["exp_by_cat"].items():
+                pv = prev["exp_by_cat"].get(k, 0.0)
+                if cv - pv > 0 and (pv == 0 or (cv - pv) / pv >= 0.25):
+                    rises.append((k, cv - pv, pv))
+            if rises:
+                top_rise = max(rises, key=lambda x: x[1])
+                if top_rise[1] >= max(1000.0, cur["expense"] * 0.05):
+                    pct_txt = "new" if top_rise[2] == 0 else f"+{top_rise[1]/top_rise[2]*100:.0f}%"
+                    insights.append(f"Largest YoY spending jump: {top_rise[0]} ({sym}{top_rise[1]:,.0f}, {pct_txt}).")
+
+        # 6. Income Diversification & Operating Leverage
+        if has_prev:
+            inc_g = (cur["income"] - prev["income"]) / abs(prev["income"]) * 100.0 if prev["income"] > 0 else 0.0
+            exp_g = (cur["expense"] - prev["expense"]) / abs(prev["expense"]) * 100.0 if prev["expense"] > 0 else 0.0
+            if exp_g > inc_g + 3:
+                insights.append(f"Expense growth ({exp_g:+.1f}%) outpaced income growth ({inc_g:+.1f}%) YoY — watch for lifestyle creep.")
+                actions.append(("Medium", "Curb Expense Creep", f"Realign annual spending growth closer to income growth ({inc_g:+.1f}% YoY) to preserve margin."))
+            elif inc_g > exp_g + 3:
+                insights.append(f"Positive operating leverage: income ({inc_g:+.1f}%) outgrew expenses ({exp_g:+.1f}%) YoY.")
+
+        if cur["top1_inc_share"] > 85 and cur["income"] > 0:
+            actions.append(("Low", "Diversify Income Streams", f"Single top source supplies {cur['top1_inc_share']:.1f}% of income; building dividend or secondary income lowers concentration risk."))
+
+        # 7. Spending Volatility & Monthly Swing
+        if cur["exp_cv"] > 45 and cur["active_months"] >= 3:
+            actions.append(("Low", "Smooth Monthly Spending Spikes", f"Monthly expense volatility (CV) is {cur['exp_cv']:.1f}%; plan ahead for large irregular expenses so monthly cash flow stays predictable."))
+        if cur["best_month"] is not None and cur["worst_month"] is not None and cur["best_month"] != cur["worst_month"]:
+            bn = cur["monthly"][cur["best_month"]]["income"] - cur["monthly"][cur["best_month"]]["expense"]
+            wn = cur["monthly"][cur["worst_month"]]["income"] - cur["monthly"][cur["worst_month"]]["expense"]
+            insights.append(f"Net cash flow ranged from {sym}{wn:,.0f} ({MONTHS[cur['worst_month']-1]}) to {sym}{bn:,.0f} ({MONTHS[cur['best_month']-1]}).")
+
+        # 8. Debt, Maturity Wall, Rate Shock & Receivables
+        if maturity_buckets["Overdue"] > 0:
+            actions.append(("High", "Clear Overdue Debt Balance", f"{sym}{maturity_buckets['Overdue']:,.0f} is past due; settle promptly to avoid penalty interest and credit impact."))
+        if high_rate_debts:
+            top_hr = sorted(high_rate_debts, key=lambda x: x[2], reverse=True)[0]
+            actions.append(("High", "Pay Down High-Interest Debt First", f"'{top_hr[0]}' carries {top_hr[2]:.2f}% APR on {sym}{top_hr[1]:,.0f}; prioritize extra principal payments."))
+        elif debt_to_asset > 40:
+            actions.append(("Medium", "Lower Leverage (Debt-to-Asset)", f"Debt-to-Asset is {debt_to_asset:.1f}%; aim below 35–40% for stronger balance-sheet resilience."))
+        if dsr > 35:
+            actions.append(("High", "Reduce Debt Service Ratio (DSR)", f"Estimated DSR is {dsr:.1f}% of monthly income (above 35% comfort threshold). Consider refinancing or term restructuring."))
+        if debt_owe > 0 and stress_2_mo > 0 and cur["avg_inc"] > 0 and (stress_2_mo / cur["avg_inc"] * 100.0) >= 3.0:
+            actions.append(("Medium", "Buffer Against Rate Hikes", f"A +2.0% rate shock adds {sym}{stress_2_mo:,.0f}/mo ({sym}{stress_2_ann:,.0f}/yr) in interest; consider fixing rates or accelerating payoff."))
+        if debt_recv > 0 and gross_assets > 0 and (debt_recv / gross_assets * 100.0) >= 10.0:
+            actions.append(("Low", "Track Receivable Collection", f"Receivables total {sym}{debt_recv:,.0f} ({debt_recv/gross_assets*100:.1f}% of gross assets); follow up on repayment schedules."))
+
+        # 9. FX Concentration
+        if total_fx_asset_pct >= 25.0:
+            insights.append(f"Non-{base} currencies represent {total_fx_asset_pct:.1f}% of gross assets — monitor FX translation swings.")
+
+        # Order actions High -> Medium -> Low -> Strength
+        prio_order = {"High": 0, "Medium": 1, "Low": 2, "Strength": 3}
+        actions.sort(key=lambda x: prio_order.get(x[0], 9))
+        if not actions:
+            actions.append(("Strength", "Maintain Current Course", "Liquidity, savings, allocation, and debt ratios are all in healthy ranges. Keep reviewing annually."))
+
+        return {
+            "year": year,
+            "base": base,
+            "sym": sym,
+            "cur": cur,
+            "prev": prev,
+            "has_prev": has_prev,
+            "alloc": alloc,
+            "gross_assets": gross_assets,
+            "acct_debt": acct_debt,
+            "debt_owe": debt_owe,
+            "debt_recv": debt_recv,
+            "total_liabilities": total_liabilities,
+            "current_nw": current_nw,
+            "liquid_cash": liquid_cash,
+            "cash_share": cash_share,
+            "invest_share": invest_share,
+            "debt_to_asset": debt_to_asset,
+            "dti": dti,
+            "dsr": dsr,
+            "est_monthly_ds": est_monthly_ds,
+            "annual_interest": annual_interest,
+            "stress_1_ann": stress_1_ann,
+            "stress_2_ann": stress_2_ann,
+            "stress_1_mo": stress_1_mo,
+            "stress_2_mo": stress_2_mo,
+            "weighted_avg_rate": weighted_avg_rate,
+            "maturity_buckets": maturity_buckets,
+            "runway_months": runway_months,
+            "nw_series": nw_series,
+            "nw_return_pct": nw_return_pct,
+            "nw_max_dd_pct": nw_max_dd_pct,
+            "fx_rows": fx_rows,
+            "fx_time": fx_time,
+            "total_fx_asset_pct": total_fx_asset_pct,
+            "insights": insights,
+            "actions": actions,
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+
+    # ---- Headless Chart Rendering (returns dict with base64 + exact pixel dimensions) ----
+    @staticmethod
+    def _fig_to_asset(fig, dpi=150):
+        buf = io.BytesIO()
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        fig.savefig(buf, format="png", dpi=dpi, facecolor="white", bbox_inches="tight", pad_inches=0.06)
+        raw = buf.getvalue()
+        buf.close()
+        fig.clear()
+        # Parse PNG IHDR width/height directly (zero PIL dependency!)
+        w_px = int.from_bytes(raw[16:20], "big")
+        h_px = int.from_bytes(raw[20:24], "big")
+        return {"b64": base64.b64encode(raw).decode("ascii"), "w": max(1, w_px), "h": max(1, h_px)}
+
+    def _chart_sankey(self, data):
+        cur = data["cur"]
+        sym = data["sym"]
+        inc_total = cur["income"]
+        exp_total = cur["expense"]
+
+        fig = Figure(figsize=(8.0, 3.05), dpi=150)
+        ax = fig.add_subplot(111)
+        ax.set_facecolor("#ffffff")
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, 10)
+        ax.axis("off")
+
+        if inc_total <= 0 and exp_total <= 0:
+            ax.text(5, 5, "No cash flow data for Sankey diagram", ha="center", va="center", color="#94a3b8", fontsize=10)
+            return self._fig_to_asset(fig)
+
+        inc_sorted = sorted(cur["inc_by_cat"].items(), key=lambda x: x[1], reverse=True)
+        left_items = inc_sorted[:5]
+        other_inc = sum(v for _, v in inc_sorted[5:])
+        if other_inc > 0:
+            left_items.append(("Other Income", other_inc))
+        if exp_total > inc_total:
+            left_items.append(("Reserves/Deficit", exp_total - inc_total))
+        if not left_items:
+            left_items = [("No Income", 0.01)]
+
+        exp_sorted = sorted(cur["exp_by_cat"].items(), key=lambda x: x[1], reverse=True)
+        right_items = exp_sorted[:6]
+        other_exp = sum(v for _, v in exp_sorted[6:])
+        if other_exp > 0:
+            right_items.append(("Other Expense", other_exp))
+        if inc_total > exp_total:
+            right_items.append(("Net Savings", inc_total - exp_total))
+        if not right_items:
+            right_items = [("No Expense", 0.01)]
+
+        total_flow = max(inc_total, exp_total, 1e-6)
+        usable_h = 7.6
+        y_top = 8.75
+
+        def layout_nodes(items, gap=0.22):
+            total_gap = gap * max(0, len(items) - 1)
+            avail = max(1.0, usable_h - total_gap)
+            raw_h = [max(0.32, (v / total_flow) * avail) for _, v in items]
+            scale = avail / sum(raw_h)
+            heights = [h * scale for h in raw_h]
+            nodes = []
+            y = y_top
+            for (nm, val), h in zip(items, heights):
+                nodes.append((nm, val, y - h, y))
+                y -= h + gap
+            return nodes
+
+        left_nodes = layout_nodes(left_items, gap=0.22)
+        right_nodes = layout_nodes(right_items, gap=0.18)
+
+        mid_x0, mid_x1 = 4.68, 5.32
+        mid_y0, mid_y1 = y_top - usable_h, y_top
+
+        def draw_ribbon(x0, y0_bot, y0_top, x1, y1_bot, y1_top, color, alpha=0.30):
+            cx = (x0 + x1) * 0.5
+            verts = [
+                (x0, y0_top),
+                (cx, y0_top), (cx, y1_top), (x1, y1_top),
+                (x1, y1_bot),
+                (cx, y1_bot), (cx, y0_bot), (x0, y0_bot),
+                (x0, y0_top),
+            ]
+            codes = [
+                MplPath.MOVETO,
+                MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4,
+                MplPath.LINETO,
+                MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4,
+                MplPath.CLOSEPOLY,
+            ]
+            ax.add_patch(PathPatch(MplPath(verts, codes), facecolor=color, edgecolor="none", alpha=alpha))
+
+        inc_colors = ["#059669", "#10b981", "#0d9488", "#14b8a6", "#34d399", "#64748b"]
+        exp_colors = ["#dc2626", "#e11d48", "#f97316", "#f59e0b", "#6366f1", "#8b5cf6", "#64748b"]
+
+        left_x0, left_x1 = 2.25, 2.50
+        right_x0, right_x1 = 7.50, 7.75
+
+        ax.add_patch(FancyBboxPatch((mid_x0, mid_y0), mid_x1 - mid_x0, mid_y1 - mid_y0,
+                                    boxstyle="round,pad=0.02,rounding_size=0.08",
+                                    facecolor="#1e3a5f", edgecolor="none"))
+        ax.text((mid_x0 + mid_x1) / 2, y_top + 0.28, f"Cash Pool\n{sym}{total_flow:,.0f}",
+                ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#0f172a")
+
+        cy_l = mid_y1
+        for i, (nm, val, y0, y1) in enumerate(left_nodes):
+            col = "#dc2626" if nm == "Reserves/Deficit" else inc_colors[i % len(inc_colors)]
+            ax.add_patch(FancyBboxPatch((left_x0, y0), left_x1 - left_x0, y1 - y0,
+                                        boxstyle="round,pad=0.01,rounding_size=0.04",
+                                        facecolor=col, edgecolor="none"))
+            band = (val / total_flow) * usable_h
+            draw_ribbon(left_x1, y0, y1, mid_x0, cy_l - band, cy_l, col, alpha=0.30)
+            cy_l -= band
+            lbl = (nm[:14] + "…") if len(nm) > 15 else nm
+            pct = val / total_flow * 100.0
+            ax.text(left_x0 - 0.14, (y0 + y1) / 2, f"{lbl}\n{sym}{val:,.0f} ({pct:.0f}%)",
+                    ha="right", va="center", fontsize=6.9, color="#1e293b")
+
+        cy_r = mid_y1
+        for i, (nm, val, y0, y1) in enumerate(right_nodes):
+            col = "#059669" if nm == "Net Savings" else exp_colors[i % len(exp_colors)]
+            ax.add_patch(FancyBboxPatch((right_x0, y0), right_x1 - right_x0, y1 - y0,
+                                        boxstyle="round,pad=0.01,rounding_size=0.04",
+                                        facecolor=col, edgecolor="none"))
+            band = (val / total_flow) * usable_h
+            draw_ribbon(mid_x1, cy_r - band, cy_r, right_x0, y0, y1, col, alpha=0.30)
+            cy_r -= band
+            lbl = (nm[:14] + "…") if len(nm) > 15 else nm
+            pct = val / total_flow * 100.0
+            ax.text(right_x1 + 0.14, (y0 + y1) / 2, f"{lbl}\n{sym}{val:,.0f} ({pct:.0f}%)",
+                    ha="left", va="center", fontsize=6.9, color="#1e293b")
+
+        ax.set_title(f"{data['year']} Cash Flow Sankey  (Income  →  Outflows & Net Savings)",
+                     fontsize=9.2, fontweight="bold", color="#0f172a", pad=3)
+        fig.subplots_adjust(left=0.01, right=0.99, top=0.89, bottom=0.01)
+        return self._fig_to_asset(fig)
+
+    def _chart_monthly_cashflow(self, data):
+        cur = data["cur"]
+        incomes = [cur["monthly"][m]["income"] for m in range(1, 13)]
+        expenses = [cur["monthly"][m]["expense"] for m in range(1, 13)]
+        nets = [i - e for i, e in zip(incomes, expenses)]
+
+        fig = Figure(figsize=(8.0, 2.55), dpi=150)
+        ax = fig.add_subplot(111)
+        ax.set_facecolor("#ffffff")
+        x = list(range(12))
+        w = 0.36
+        ax.bar([i - w / 2 for i in x], incomes, width=w, color="#16a34a", label="Income", alpha=0.88)
+        ax.bar([i + w / 2 for i in x], expenses, width=w, color="#dc2626", label="Expense", alpha=0.84)
+        ax.plot(x, nets, color="#1e3a5f", linewidth=1.8, label="Net Cash Flow")
+        ax.axhline(0, color="#94a3b8", linewidth=0.8)
+        ax.set_xticks(x)
+        ax.set_xticklabels(MONTHS, fontsize=7.5)
+        ax.tick_params(axis="y", labelsize=7.5)
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+        ax.grid(axis="y", linestyle="--", alpha=0.35, color="#cbd5e1")
+        ax.set_axisbelow(True)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.set_title(f"{data['year']} Monthly Income, Expense & Net Cash Flow ({data['base']})",
+                     fontsize=9.2, fontweight="bold", color="#0f172a", pad=5)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=3, frameon=False, fontsize=7.5)
+        fig.subplots_adjust(left=0.09, right=0.98, top=0.86, bottom=0.25)
+        return self._fig_to_asset(fig)
+
+    def _chart_categories(self, data):
+        cur = data["cur"]
+        fig = Figure(figsize=(8.0, 2.45), dpi=150)
+        panels = [
+            ("Top Income Categories", cur["inc_by_cat"], "#16a34a"),
+            ("Top Expense Categories", cur["exp_by_cat"], "#dc2626"),
+        ]
+        for idx, (title, cat_map, color) in enumerate(panels, 1):
+            ax = fig.add_subplot(1, 2, idx)
+            ax.set_facecolor("#ffffff")
+            items = sorted(cat_map.items(), key=lambda x: x[1], reverse=True)[:6]
+            if not items:
+                ax.text(0.5, 0.5, "No data", ha="center", va="center", color="#94a3b8", fontsize=9)
+                ax.set_axis_off()
+            else:
+                labels = [(k[:15] + "…") if len(k) > 16 else k for k, _ in items][::-1]
+                vals = [v for _, v in items][::-1]
+                bars = ax.barh(labels, vals, color=color, alpha=0.84, height=0.60)
+                max_v = max(vals) if vals else 1.0
+                ax.set_xlim(0, max_v * 1.28)
+                for b, v in zip(bars, vals):
+                    ax.text(v + max_v * 0.02, b.get_y() + b.get_height() / 2,
+                            f"{v:,.0f}", va="center", fontsize=6.7, color="#334155")
+                ax.tick_params(axis="both", labelsize=7.2)
+                ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+                ax.grid(axis="x", linestyle="--", alpha=0.3, color="#cbd5e1")
+                ax.set_axisbelow(True)
+                for sp in ("top", "right"):
+                    ax.spines[sp].set_visible(False)
+            ax.set_title(title, fontsize=8.8, fontweight="bold", color="#0f172a", pad=4)
+        fig.subplots_adjust(left=0.14, right=0.97, top=0.85, bottom=0.16, wspace=0.46)
+        return self._fig_to_asset(fig)
+
+    def _chart_yoy_and_allocation(self, data):
+        fig = Figure(figsize=(8.0, 2.55), dpi=150)
+
+        ax1 = fig.add_subplot(1, 2, 1)
+        ax1.set_facecolor("#ffffff")
+        cur, prev = data["cur"], data["prev"]
+        labels = ["Income", "Expense", "Net"]
+        if data["has_prev"]:
+            p_vals = [prev["income"], prev["expense"], prev["net"]]
+            c_vals = [cur["income"], cur["expense"], cur["net"]]
+            x = [0, 1, 2]
+            w = 0.34
+            ax1.bar([i - w / 2 for i in x], p_vals, width=w, color="#94a3b8", label=str(prev["year"]))
+            ax1.bar([i + w / 2 for i in x], c_vals, width=w, color="#1e3a5f", label=str(cur["year"]))
+            ax1.set_xticks(x)
+            ax1.set_xticklabels(labels, fontsize=7.6)
+            ax1.axhline(0, color="#64748b", linewidth=0.7)
+            ax1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+            ax1.legend(frameon=False, fontsize=7.2, loc="best")
+            ax1.set_title(f"YoY Comparison ({prev['year']} vs {cur['year']})", fontsize=8.8, fontweight="bold", color="#0f172a", pad=4)
+        else:
+            c_vals = [cur["income"], cur["expense"], cur["net"]]
+            colors = ["#16a34a", "#dc2626", "#1e3a5f" if cur["net"] >= 0 else "#dc2626"]
+            ax1.bar(labels, c_vals, color=colors, width=0.5, alpha=0.88)
+            ax1.axhline(0, color="#64748b", linewidth=0.7)
+            ax1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+            ax1.set_title(f"{cur['year']} Cash Flow Snapshot", fontsize=8.8, fontweight="bold", color="#0f172a", pad=4)
+        ax1.tick_params(axis="y", labelsize=7.2)
+        ax1.grid(axis="y", linestyle="--", alpha=0.3, color="#cbd5e1")
+        ax1.set_axisbelow(True)
+        for sp in ("top", "right"):
+            ax1.spines[sp].set_visible(False)
+
+        ax2 = fig.add_subplot(1, 2, 2)
+        alloc = {k: v for k, v in data["alloc"].items() if v > 0}
+        if not alloc:
+            ax2.text(0.5, 0.5, "No asset balances", ha="center", va="center", color="#94a3b8", fontsize=9)
+            ax2.set_axis_off()
+        else:
+            palette = {
+                "Cash": "#0ea5e9",
+                "Investment": "#6366f1",
+                "Fixed": "#f59e0b",
+                "Receivable": "#10b981",
+                "Other": "#94a3b8",
+            }
+            vals = list(alloc.values())
+            keys = list(alloc.keys())
+            cols = [palette.get(k, "#94a3b8") for k in keys]
+            wedges, _, _ = ax2.pie(
+                vals, colors=cols, autopct=lambda p: f"{p:.0f}%" if p >= 5 else "",
+                startangle=90, wedgeprops={"width": 0.42, "edgecolor": "white"},
+                pctdistance=0.79, textprops={"fontsize": 6.8, "color": "white", "fontweight": "bold"},
+            )
+            ax2.text(0, 0, f"{data['sym']}{data['gross_assets']:,.0f}", ha="center", va="center",
+                     fontsize=6.8, fontweight="bold", color="#0f172a")
+            ax2.legend(wedges, [f"{k} ({v/sum(vals)*100:.1f}%)" for k, v in alloc.items()],
+                       loc="center left", bbox_to_anchor=(0.94, 0.5), frameon=False, fontsize=7.0)
+        ax2.set_title("Asset Allocation", fontsize=8.8, fontweight="bold", color="#0f172a", pad=4)
+        fig.subplots_adjust(left=0.09, right=0.81, top=0.85, bottom=0.14, wspace=0.28)
+        return self._fig_to_asset(fig)
+
+    def _chart_networth_trend(self, data):
+        nw_series = data["nw_series"]
+        if len(nw_series) < 2:
+            return None
+        dates = [str(r["date"])[5:10] if str(r["date"]).startswith(str(data["year"])) else str(r["date"])[:7] for r in nw_series]
+        vals = [float(r.get("net_worth", float(r.get("assets", 0.0)) - float(r.get("liabilities", 0.0)))) for r in nw_series]
+
+        fig = Figure(figsize=(8.0, 2.05), dpi=150)
+        ax = fig.add_subplot(111)
+        ax.set_facecolor("#ffffff")
+        x = list(range(len(vals)))
+        ax.plot(x, vals, color="#0f766e", linewidth=2.0)
+        ax.fill_between(x, vals, min(vals), color="#14b8a6", alpha=0.12)
+        ax.set_xticks(x)
+        step = max(1, len(dates) // 10)
+        ax.set_xticklabels([d if i % step == 0 or i == len(dates) - 1 else "" for i, d in enumerate(dates)], fontsize=7.2)
+        ax.tick_params(axis="y", labelsize=7.2)
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+        ax.grid(axis="y", linestyle="--", alpha=0.35, color="#cbd5e1")
+        ax.set_axisbelow(True)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        ax.set_title(f"Net Worth Trajectory ({data['base']})", fontsize=9.0, fontweight="bold", color="#0f172a", pad=4)
+        fig.subplots_adjust(left=0.09, right=0.98, top=0.84, bottom=0.20)
+        return self._fig_to_asset(fig)
+
+    # ---- Aspect-preserving <img> tag (exact pixel width & height for crisp Qt + PDF) ----
+    @staticmethod
+    def _img_tag(asset, target_w=720):
+        w_px = asset["w"]
+        h_px = asset["h"]
+        disp_w = int(target_w)
+        disp_h = max(1, int(round(h_px * disp_w / max(1, w_px))))
+        return (
+            f'<img src="data:image/png;base64,{asset["b64"]}" '
+            f'width="{disp_w}" height="{disp_h}" '
+            f'style="display:block;margin:2px auto;border:1px solid #e2e8f0;" />'
+        )
+
+    # ---- HTML Report Builder (clean minimalist executive design, QTextBrowser & A4 PDF safe) ----
+    def _build_html(self, data, charts=None, preview_w=720, for_pdf=False):
+        if charts is None:
+            charts = {
+                "sankey": self._chart_sankey(data),
+                "monthly": self._chart_monthly_cashflow(data),
+                "cats": self._chart_categories(data),
+                "yoy_alloc": self._chart_yoy_and_allocation(data),
+                "nw": self._chart_networth_trend(data),
+            }
+
+        sym = html.escape(data["sym"])
+        base = html.escape(data["base"])
+        year = data["year"]
+        cur = data["cur"]
+        prev = data["prev"]
+        has_prev = data["has_prev"]
+
+        content_w = max(520, min(920, int(preview_w)))
+        chart_w = content_w - 8
+
+        def badge(c, p, inv=False):
+            return self._fmt_yoy_badge(c, p, invert=inv) if has_prev else ""
+
+        def kpi_cell(title, val, sub="", b_html="", accent="#1e3a5f"):
+            return (
+                f'<td width="25%" style="padding:3px;">'
+                f'<table width="100%" cellspacing="0" cellpadding="0" '
+                f'style="background-color:#ffffff;border:1px solid #e2e8f0;border-top:3px solid {accent};">'
+                f'<tr><td style="padding:7px 9px;">'
+                f'<div style="font-size:8.5px;color:#64748b;text-transform:uppercase;">{html.escape(title)}</div>'
+                f'<div style="font-size:14px;font-weight:bold;color:#0f172a;margin:2px 0;">{html.escape(val)}</div>'
+                f'<div style="font-size:9px;color:#64748b;">{b_html} {html.escape(sub)}</div>'
+                f'</td></tr></table></td>'
+            )
+
+        kpi_table = (
+            f'<table width="{content_w}" cellspacing="0" cellpadding="0" style="margin:5px 0 4px 0;"><tr>'
+            + kpi_cell("Total Income", f"{data['sym']}{cur['income']:,.0f}", f"avg {data['sym']}{cur['avg_inc']:,.0f}/mo", badge(cur["income"], prev["income"]), "#16a34a")
+            + kpi_cell("Total Expense", f"{data['sym']}{cur['expense']:,.0f}", f"avg {data['sym']}{cur['avg_exp']:,.0f}/mo", badge(cur["expense"], prev["expense"], inv=True), "#dc2626")
+            + kpi_cell("Net Cash Flow", f"{data['sym']}{cur['net']:,.0f}", f"Savings {cur['savings_rate']:.1f}%", badge(cur["net"], prev["net"]), "#0f766e" if cur["net"] >= 0 else "#dc2626")
+            + kpi_cell("Current Net Worth", f"{data['sym']}{data['current_nw']:,.0f}", f"Debt {data['sym']}{data['total_liabilities']:,.0f}", "", "#1e3a5f")
+            + '</tr></table>'
+        )
+
+        # Insights + Action Plan
+        ins_li = "".join(f'<li style="margin:2px 0;">{html.escape(i)}</li>' for i in data["insights"]) or '<li>Add more transactions to unlock automated insights.</li>'
+        act_colors = {
+            "High": ("#fee2e2", "#991b1b"),
+            "Medium": ("#fef3c7", "#92400e"),
+            "Low": ("#e0f2fe", "#075985"),
+            "Strength": ("#dcfce7", "#166534"),
+        }
+        act_rows = []
+        for prio, title, desc in data["actions"]:
+            bg, fg = act_colors.get(prio, ("#f1f5f9", "#334155"))
+            act_rows.append(
+                f'<tr><td width="52" style="padding:3px 4px;vertical-align:top;">'
+                f'<span style="background-color:{bg};color:{fg};font-size:8.5px;font-weight:bold;padding:1px 4px;">{html.escape(prio)}</span></td>'
+                f'<td style="padding:3px 4px;font-size:9.5px;color:#1e293b;"><b>{html.escape(title)}:</b> {html.escape(desc)}</td></tr>'
+            )
+        insights_actions_html = (
+            f'<table width="{content_w}" cellspacing="0" cellpadding="0" style="margin:3px 0 6px 0;"><tr>'
+            f'<td width="44%" style="vertical-align:top;padding:0 3px 0 0;">'
+            f'<table width="100%" cellspacing="0" cellpadding="0" style="background-color:#ffffff;border:1px solid #e2e8f0;border-left:3px solid #0284c7;">'
+            f'<tr><td style="padding:7px 9px;font-size:9.5px;color:#1e293b;">'
+            f'<div style="font-size:10px;font-weight:bold;color:#0369a1;margin-bottom:3px;">Executive Insights</div>'
+            f'<ul style="margin:0 0 0 14px;padding:0;">{ins_li}</ul></td></tr></table></td>'
+            f'<td width="56%" style="vertical-align:top;padding:0 0 0 3px;">'
+            f'<table width="100%" cellspacing="0" cellpadding="0" style="background-color:#ffffff;border:1px solid #e2e8f0;border-left:3px solid #0f766e;">'
+            f'<tr><td style="padding:6px 8px;">'
+            f'<div style="font-size:10px;font-weight:bold;color:#0f766e;margin-bottom:2px;">Action Plan &amp; Improvements</div>'
+            f'<table width="100%" cellspacing="0" cellpadding="0">{"".join(act_rows)}</table></td></tr></table></td>'
+            '</tr></table>'
+        )
+
+        def sec_title(txt):
+            return (
+                f'<table width="{content_w}" cellspacing="0" cellpadding="0" style="margin:8px 0 3px 0;">'
+                f'<tr><td style="font-size:11px;font-weight:bold;color:#0f172a;'
+                f'border-bottom:1.5px solid #1e3a5f;padding-bottom:2px;">{txt}</td></tr></table>'
+            )
+
+        # Charts
+        sec_idx = 1
+        sankey_html = sec_title(f"{sec_idx}. Cash Flow Sankey") + self._img_tag(charts["sankey"], chart_w)
+        sec_idx += 1
+        monthly_html = sec_title(f"{sec_idx}. Cash Flow Trend &amp; Asset Allocation") + self._img_tag(charts["monthly"], chart_w)
+        yoy_alloc_html = self._img_tag(charts["yoy_alloc"], chart_w)
+        sec_idx += 1
+
+        nw_chart_html = ""
+        if charts.get("nw"):
+            extra_nw = ""
+            if data["nw_return_pct"] is not None:
+                extra_nw = (
+                    f' &nbsp;<span style="font-size:9px;color:#64748b;font-weight:normal;">'
+                    f'(Snapshot Return: {data["nw_return_pct"]:+.1f}% | Max Drawdown: {data["nw_max_dd_pct"]:.1f}%)</span>'
+                )
+            nw_chart_html = sec_title(f"{sec_idx}. Net Worth Trajectory{extra_nw}") + self._img_tag(charts["nw"], chart_w)
+            sec_idx += 1
+
+        # Multi-dimensional ratios + Debt Stress Test
+        def r_status(ok, warn=False):
+            if ok:
+                return '<span style="color:#15803d;font-weight:bold;">Healthy</span>'
+            if warn:
+                return '<span style="color:#b45309;font-weight:bold;">Watch</span>'
+            return '<span style="color:#b91c1c;font-weight:bold;">Action</span>'
+
+        ratio_rows = [
+            ("Savings Rate", f"{cur['savings_rate']:.1f}%", "≥ 20%", r_status(cur["savings_rate"] >= 20, cur["savings_rate"] >= 10)),
+            ("Expense-to-Income", f"{cur['expense_ratio']:.1f}%", "≤ 80%", r_status(cur["expense_ratio"] <= 80, cur["expense_ratio"] <= 95)),
+            ("Emergency Runway", f"{data['runway_months']:.1f} mo", "3–6 mo", r_status(data["runway_months"] >= 6, data["runway_months"] >= 3)),
+            ("Cash / Invest Share", f"{data['cash_share']:.1f}% / {data['invest_share']:.1f}%", "Asset mix", r_status(data["invest_share"] >= 15 and 10 <= data["cash_share"] <= 55, True)),
+            ("Debt-to-Asset", f"{data['debt_to_asset']:.1f}%", "≤ 40%", r_status(data["debt_to_asset"] <= 35, data["debt_to_asset"] <= 50)),
+            ("Debt-to-Income (DTI)", f"{data['dti']:.1f}%", "≤ 100%", r_status(data["dti"] <= 50, data["dti"] <= 100)),
+            ("Est. DSR (Monthly)", f"{data['dsr']:.1f}%", "≤ 35%", r_status(data["dsr"] <= 28, data["dsr"] <= 35)),
+            ("Weighted Debt APR", f"{data['weighted_avg_rate']:.2f}%", "Lower better", r_status(data["weighted_avg_rate"] <= 4.0, data["weighted_avg_rate"] <= 6.5)),
+            ("Inc / Exp Volatility (CV)", f"{cur['inc_cv']:.1f}% / {cur['exp_cv']:.1f}%", "Lower stabler", r_status(cur["exp_cv"] <= 30, cur["exp_cv"] <= 45)),
+            ("Top-3 Exp / Top-1 Inc", f"{cur['top3_exp_share']:.1f}% / {cur['top1_inc_share']:.1f}%", "Concentration", r_status(cur["top3_exp_share"] <= 65, True)),
+        ]
+        ratio_trs = "".join(
+            f'<tr style="background-color:{"#f8fafc" if i % 2 else "#ffffff"};">'
+            f'<td style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">{html.escape(m)}</td>'
+            f'<td align="right" style="padding:3px 5px;font-weight:bold;border-bottom:1px solid #f1f5f9;">{html.escape(v)}</td>'
+            f'<td style="padding:3px 5px;color:#64748b;border-bottom:1px solid #f1f5f9;">{html.escape(b)}</td>'
+            f'<td align="center" style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">{s}</td></tr>'
+            for i, (m, v, b, s) in enumerate(ratio_rows)
+        )
+        ratios_table = (
+            '<table width="100%" cellspacing="0" cellpadding="0" style="font-size:9px;border:1px solid #e2e8f0;border-collapse:collapse;">'
+            '<tr style="background-color:#1e3a5f;color:#ffffff;">'
+            '<th align="left" style="padding:4px 5px;">Ratio</th><th align="right" style="padding:4px 5px;">Value</th>'
+            '<th align="left" style="padding:4px 5px;">Target</th><th align="center" style="padding:4px 5px;">Status</th></tr>'
+            f'{ratio_trs}</table>'
+        )
+
+        if data["debt_owe"] > 0:
+            mat_trs = "".join(
+                f'<tr><td style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">{html.escape(k)}</td>'
+                f'<td align="right" style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">{sym}{v:,.0f}</td></tr>'
+                for k, v in data["maturity_buckets"].items() if v > 0
+            )
+            debt_panel = (
+                '<table width="100%" cellspacing="0" cellpadding="0" style="font-size:9px;border:1px solid #e2e8f0;border-collapse:collapse;">'
+                '<tr style="background-color:#334155;color:#ffffff;"><th align="left" style="padding:4px 5px;">Debt Maturity &amp; Stress Test</th><th align="right" style="padding:4px 5px;">Amount / Impact</th></tr>'
+                f'{mat_trs}'
+                f'<tr><td style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">Est. Annual Interest (Base)</td><td align="right" style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">{sym}{data["annual_interest"]:,.0f} ({sym}{data["annual_interest"]/12:,.0f}/mo)</td></tr>'
+                f'<tr style="background-color:#fffbeb;"><td style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">Rate Shock +1.0%</td><td align="right" style="padding:3px 5px;border-bottom:1px solid #f1f5f9;">+{sym}{data["stress_1_ann"]:,.0f}/yr (+{sym}{data["stress_1_mo"]:,.0f}/mo)</td></tr>'
+                f'<tr style="background-color:#fef2f2;"><td style="padding:3px 5px;">Rate Shock +2.0%</td><td align="right" style="padding:3px 5px;">+{sym}{data["stress_2_ann"]:,.0f}/yr (+{sym}{data["stress_2_mo"]:,.0f}/mo)</td></tr>'
+                '</table>'
+            )
+        else:
+            debt_panel = (
+                '<table width="100%" cellspacing="0" cellpadding="0" style="font-size:9.2px;border:1px solid #e2e8f0;border-collapse:collapse;">'
+                '<tr style="background-color:#0f766e;color:#ffffff;"><th align="left" style="padding:4px 6px;">Debt Maturity &amp; Stress Test</th></tr>'
+                '<tr><td style="padding:10px 8px;background-color:#f0fdfa;color:#115e59;">'
+                '<b>No active owed debts recorded.</b><br/>'
+                f'Gross Assets: {sym}{data["gross_assets"]:,.0f}<br/>'
+                f'Receivables: {sym}{data["debt_recv"]:,.0f}<br/>'
+                f'Credit/Negative Accounts: {sym}{data["acct_debt"]:,.0f}'
+                '</td></tr></table>'
+            )
+
+        metrics_grid = (
+            sec_title(f"{sec_idx}. Multi-Dimensional Financial Ratios &amp; Debt Stress Test")
+            + f'<table width="{content_w}" cellspacing="0" cellpadding="0"><tr>'
+            + f'<td width="58%" style="vertical-align:top;padding:0 3px 0 0;">{ratios_table}</td>'
+            + f'<td width="42%" style="vertical-align:top;padding:0 0 0 3px;">{debt_panel}</td>'
+            + '</tr></table>'
+        )
+        sec_idx += 1
+
+        # Monthly table
+        m_trs = []
+        for m in range(1, 13):
+            mi = cur["monthly"][m]["income"]
+            me = cur["monthly"][m]["expense"]
+            mn = mi - me
+            bg = "#f8fafc" if m % 2 == 0 else "#ffffff"
+            if has_prev:
+                pn = prev["monthly"][m]["income"] - prev["monthly"][m]["expense"]
+                yoy_td = f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{self._fmt_yoy_cell(mn, pn, data["sym"])}</td>'
+            else:
+                yoy_td = '<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;color:#94a3b8;">—</td>'
+            sr = f"{mn/mi*100:.0f}%" if mi > 0 else "—"
+            m_trs.append(
+                f'<tr style="background-color:{bg};">'
+                f'<td style="padding:2px 5px;font-weight:bold;border-bottom:1px solid #f1f5f9;">{MONTHS[m-1]}</td>'
+                f'<td align="right" style="padding:2px 5px;color:#15803d;border-bottom:1px solid #f1f5f9;">{sym}{mi:,.0f}</td>'
+                f'<td align="right" style="padding:2px 5px;color:#b91c1c;border-bottom:1px solid #f1f5f9;">{sym}{me:,.0f}</td>'
+                f'<td align="right" style="padding:2px 5px;font-weight:bold;border-bottom:1px solid #f1f5f9;">{sym}{mn:,.0f}</td>'
+                f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{sr}</td>{yoy_td}</tr>'
+            )
+        monthly_table = (
+            sec_title(f"{sec_idx}. Monthly Performance")
+            + f'<table width="{content_w}" cellspacing="0" cellpadding="0" style="font-size:9px;border:1px solid #e2e8f0;border-collapse:collapse;">'
+            + '<tr style="background-color:#1e3a5f;color:#ffffff;"><th align="left" style="padding:3px 5px;">Mo</th>'
+            + '<th align="right" style="padding:3px 5px;">Income</th><th align="right" style="padding:3px 5px;">Expense</th>'
+            + '<th align="right" style="padding:3px 5px;">Net</th><th align="right" style="padding:3px 5px;">Save%</th>'
+            + '<th align="right" style="padding:3px 5px;">Net YoY</th></tr>'
+            + "".join(m_trs) + '</table>'
+        )
+        sec_idx += 1
+
+        # Category Breakdown chart + side-by-side tables
+        def cat_table_compact(title, cmap, pmap, total, invert=False):
+            names = sorted(set(cmap.keys()) | (set(pmap.keys()) if pmap else set()), key=lambda k: cmap.get(k, 0.0), reverse=True)[:12]
+            if not names:
+                return f'<div style="font-size:9px;color:#94a3b8;padding:4px;">No {title.lower()} data.</div>'
+            trs = []
+            for i, nm in enumerate(names):
+                cv = cmap.get(nm, 0.0)
+                sh = (cv / total * 100.0) if total > 0 else 0.0
+                bg = "#f8fafc" if i % 2 else "#ffffff"
+                yoy_s = self._fmt_yoy_cell(cv, pmap.get(nm, 0.0), data["sym"], invert=invert) if pmap is not None else "—"
+                trs.append(
+                    f'<tr style="background-color:{bg};">'
+                    f'<td style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{html.escape(nm)}</td>'
+                    f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{sym}{cv:,.0f}</td>'
+                    f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{sh:.1f}%</td>'
+                    f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{yoy_s}</td></tr>'
+                )
+            return (
+                '<table width="100%" cellspacing="0" cellpadding="0" style="font-size:8.8px;border:1px solid #e2e8f0;border-collapse:collapse;">'
+                f'<tr style="background-color:#334155;color:#ffffff;"><th align="left" style="padding:3px 5px;">{html.escape(title)}</th>'
+                '<th align="right" style="padding:3px 5px;">Amount</th><th align="right" style="padding:3px 5px;">%</th>'
+                '<th align="right" style="padding:3px 5px;">YoY</th></tr>'
+                + "".join(trs) + '</table>'
+            )
+
+        cats_section = (
+            sec_title(f"{sec_idx}. Category Breakdown")
+            + self._img_tag(charts["cats"], chart_w)
+            + f'<table width="{content_w}" cellspacing="0" cellpadding="0" style="margin-top:4px;"><tr>'
+            + f'<td width="50%" style="vertical-align:top;padding:0 3px 0 0;">{cat_table_compact("Income Category", cur["inc_by_cat"], prev["inc_by_cat"] if has_prev else None, cur["income"], invert=False)}</td>'
+            + f'<td width="50%" style="vertical-align:top;padding:0 0 0 3px;">{cat_table_compact("Expense Category", cur["exp_by_cat"], prev["exp_by_cat"] if has_prev else None, cur["expense"], invert=True)}</td>'
+            + '</tr></table>'
+        )
+        sec_idx += 1
+
+        # FX Disclosure
+        if data["fx_rows"]:
+            fx_trs_list = []
+            for r in data["fx_rows"]:
+                rate_str = f"{r['rate']:.4f}" if r["rate"] is not None else "—"
+                fx_trs_list.append(
+                    f'<tr><td style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{html.escape(r["currency"])}</td>'
+                    f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{rate_str}</td>'
+                    f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{r["tx_vol_raw"]:,.2f} {html.escape(r["currency"])}</td>'
+                    f'<td align="right" style="padding:2px 5px;border-bottom:1px solid #f1f5f9;">{sym}{r["asset_base"]:,.0f} ({r["asset_pct"]:.1f}%)</td></tr>'
+                )
+            fx_html = (
+                sec_title(f"{sec_idx}. Currency &amp; FX Exposure Disclosure")
+                + f'<table width="{content_w}" cellspacing="0" cellpadding="0" style="font-size:8.8px;border:1px solid #e2e8f0;border-collapse:collapse;">'
+                + f'<tr style="background-color:#475569;color:#ffffff;"><th align="left" style="padding:3px 5px;">Currency</th><th align="right" style="padding:3px 5px;">Rate to {base}</th>'
+                + '<th align="right" style="padding:3px 5px;">Tx Volume (orig)</th><th align="right" style="padding:3px 5px;">Asset Exposure</th></tr>'
+                + "".join(fx_trs_list) + '</table>'
+                + f'<div style="font-size:8px;color:#64748b;margin-top:2px;">Rates updated: {html.escape(str(data["fx_time"]))}. Historical transactions converted at cached current FX rates.</div>'
+            )
+        else:
+            fx_html = f'<div style="font-size:8.5px;color:#64748b;margin-top:6px;">All tracked accounts and {year} transactions are denominated in {base}.</div>'
+
+        yoy_note = f"YoY vs {year - 1}" if has_prev else "No prior-year data"
+        pad_px = "0" if for_pdf else "6px"
+        bg_col = "#ffffff" if for_pdf else "#f8fafc"
+
+        return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Annual Financial Report {year}</title>
+<style>
+  body {{ font-family: "Segoe UI", "Microsoft YaHei", "PingFang TC", sans-serif; color: #1e293b; background-color: {bg_col}; margin: 0; padding: {pad_px}; font-size: 9.5px; }}
+</style>
+</head>
+<body>
+<table width="{content_w}" cellspacing="0" cellpadding="0" align="center"><tr><td>
+  <table width="{content_w}" cellspacing="0" cellpadding="0" style="background-color:#ffffff;border:1px solid #e2e8f0;border-left:5px solid #1e3a5f;margin-bottom:2px;">
+    <tr>
+      <td style="padding:8px 12px;">
+        <div style="font-size:16px;font-weight:bold;color:#0f172a;">{year} Annual Financial Report</div>
+        <div style="font-size:9px;color:#64748b;margin-top:1px;">{yoy_note} &nbsp;|&nbsp; Base: {base} &nbsp;|&nbsp; {cur['count']} Transactions ({cur['active_months']} Active Mo) &nbsp;|&nbsp; Generated {data['generated_at']}</div>
+      </td>
+    </tr>
+  </table>
+  {kpi_table}
+  {insights_actions_html}
+  {sankey_html}
+  {monthly_html}
+  {yoy_alloc_html}
+  {nw_chart_html}
+  {metrics_grid}
+  {monthly_table}
+  {cats_section}
+  {fx_html}
+  <div style="text-align:center;font-size:8px;color:#94a3b8;margin-top:8px;padding-top:4px;border-top:1px solid #e2e8f0;">
+    Personal Finance Manager — Local Encrypted In-Memory Database
+  </div>
+</td></tr></table>
+</body>
+</html>"""
+
+    def refresh(self):
+        self._sync_year_combo()
+        year = self.year_combo.currentData()
+        if year is None:
+            year = datetime.now().year
+        data = self._compute_report_data(int(year))
+        charts = {
+            "sankey": self._chart_sankey(data),
+            "monthly": self._chart_monthly_cashflow(data),
+            "cats": self._chart_categories(data),
+            "yoy_alloc": self._chart_yoy_and_allocation(data),
+            "nw": self._chart_networth_trend(data),
+        }
+        vp_w = self.preview.viewport().width() - 28 if hasattr(self.preview, "viewport") else 740
+        if vp_w < 520:
+            vp_w = 740
+        self._last_data = data
+        self._last_charts = charts
+        self._last_vp_w = vp_w
+        self._last_html_preview = self._build_html(data, charts=charts, preview_w=vp_w, for_pdf=False)
+        self.preview.setHtml(self._last_html_preview)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._last_data is not None and self._last_charts:
+            vp_w = self.preview.viewport().width() - 28
+            if vp_w >= 520 and abs(vp_w - self._last_vp_w) > 50:
+                self._last_vp_w = vp_w
+                self._last_html_preview = self._build_html(self._last_data, charts=self._last_charts, preview_w=vp_w, for_pdf=False)
+                self.preview.setHtml(self._last_html_preview)
+
+    def export_pdf(self):
+        if self._last_data is None:
+            self.refresh()
+        year = self._last_data["year"]
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export PDF Financial Report",
+            f"financial_report_{year}.pdf",
+            "PDF Files (*.pdf);;All Files (*)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            from PySide6.QtCore import QMarginsF, QSizeF
+            from PySide6.QtGui import QPageLayout, QPageSize, QTextDocument
+            from PySide6.QtPrintSupport import QPrinter
+
+            # ScreenResolution (96 DPI) matches HTML/CSS px 1:1 with QTextDocument!
+            printer = QPrinter(QPrinter.PrinterMode.ScreenResolution)
+            printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+            printer.setOutputFileName(path)
+            printer.setPageLayout(
+                QPageLayout(
+                    QPageSize(QPageSize.PageSizeId.A4),
+                    QPageLayout.Orientation.Portrait,
+                    QMarginsF(8, 8, 8, 8),
+                    QPageLayout.Unit.Millimeter,
+                )
+            )
+            page_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+            pdf_w = max(560, int(page_rect.width()) - 6)
+            doc = QTextDocument()
+            doc.setDocumentMargin(0)
+            doc.setPageSize(QSizeF(page_rect.width(), page_rect.height()))
+            pdf_html = self._build_html(
+                self._last_data,
+                charts=self._last_charts,
+                preview_w=pdf_w,
+                for_pdf=True,
+            )
+            doc.setHtml(pdf_html)
+            doc.print_(printer)
+            QMessageBox.information(self, "Exported", f"PDF report saved to:\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export Failed", str(e))

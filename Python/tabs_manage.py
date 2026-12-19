@@ -19,11 +19,14 @@ from matplotlib.figure import Figure
 import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
 
+import re
 from core import (
-    Account, Category, CurrencyConverter, Debt, Transaction,
-    derive_key, enc_path, encrypt_file, gen_salt, load_meta,
-    make_verifier, save_meta, secure_delete,
+    AAD_VERSION, Account, Category, CurrencyConverter, Debt, SCHEMA_VERSION,
+    Transaction, _atomic_write_bytes, _build_aad, check_verifier, derive_key,
+    enc_path, encrypt_bytes, gen_salt, load_meta, make_verifier, save_meta,
+    secure_delete,
 )
+from PySide6.QtWidgets import QInputDialog
 from ui import (
     CARD_STYLE, DIALOG_STYLE, MplCanvas, currency_symbol, enable_pie_hover,
     enable_sort_filter, set_cjk_font as _set_cjk_font,
@@ -394,8 +397,6 @@ class AccountsTab(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll)
 
-        self.refresh()
-
     def _make_pie_card(self, title):
         card = QFrame()
         card.setStyleSheet(CARD_STYLE)
@@ -631,8 +632,7 @@ class AccountsTab(QWidget):
             ax.axis("equal")
             enable_pie_hover(fig, ax, wedges, names, values, total, sym)
         fig.tight_layout()
-        canvas.draw()
-        canvas.flush_events()
+        canvas.draw_idle()
 
     def _draw_allocation_pie(self, data):
         items = [
@@ -696,6 +696,7 @@ class AccountsTab(QWidget):
     def _fill_table(self, data):
         accounts = self._sort_accounts(data["accounts"], data["base"])
         base = data["base"]
+        self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(accounts))
 
@@ -741,6 +742,7 @@ class AccountsTab(QWidget):
             self.table.setCellWidget(i, 6, btn_widget)
             self.table.setRowHeight(i, 36)
 
+        self.table.setUpdatesEnabled(True)
         self._adjust_table_height()
 
     def add_account(self):
@@ -1085,7 +1087,6 @@ class TransactionsTab(QWidget):
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
-        self.refresh()
 
     def _sort_key(self, item):
         trans, converted = item
@@ -1146,6 +1147,7 @@ class TransactionsTab(QWidget):
 
         total_income = 0.0
         total_expense = 0.0
+        self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(filtered))
 
@@ -1197,6 +1199,7 @@ class TransactionsTab(QWidget):
             self.table.setCellWidget(i, 7, btn_widget)
             self.table.setRowHeight(i, 40)
 
+        self.table.setUpdatesEnabled(True)
         self.records_value.setText(str(len(filtered)))
         self.income_value.setText(f"{base_symbol}{total_income:,.2f}")
         self.expense_value.setText(f"{base_symbol}{total_expense:,.2f}")
@@ -1538,22 +1541,23 @@ class DebtsTab(QWidget):
         top_row.setSpacing(8)
 
         stats_frame = QFrame()
-        stats_frame.setStyleSheet("QFrame { background-color: white; border-radius: 10px; padding: 8px 12px; }")
+        stats_frame.setObjectName("debts_stats_frame")
+        stats_frame.setStyleSheet("#debts_stats_frame { background-color: white; border-radius: 10px; }")
         stats_frame.setMinimumHeight(230)
         stats_layout = QVBoxLayout(stats_frame)
-        stats_layout.setContentsMargins(0, 0, 0, 0)
-        stats_layout.setSpacing(16)
+        stats_layout.setContentsMargins(16, 14, 16, 14)
+        stats_layout.setSpacing(12)
 
         def make_stat(title, color):
             c = QVBoxLayout()
-            c.setSpacing(0)
+            c.setSpacing(2)
             lbl = QLabel(title)
             _set_cjk_font(lbl)
-            lbl.setStyleSheet("font-size: 11px; color: #7f8c8d;")
+            lbl.setStyleSheet("font-size: 11px; color: #7f8c8d; background: transparent; padding: 0px;")
             val = QLabel("HK$ 0.00")
             _set_cjk_font(val)
-            val.setStyleSheet(f"font-size: 17px; font-weight: bold; color: {color};")
-            val.setMinimumHeight(26)
+            val.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {color}; background: transparent; padding: 2px 0px;")
+            val.setMinimumHeight(30)
             val.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             c.addWidget(lbl)
             c.addWidget(val)
@@ -1624,7 +1628,6 @@ class DebtsTab(QWidget):
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
-        self.refresh()
 
     def _sort_debts(self, debts, base_currency):
         if not debts:
@@ -1665,6 +1668,7 @@ class DebtsTab(QWidget):
         base_symbol = currency_symbol(base_currency)
 
         debts = self._sort_debts(self.db.get_debts(), base_currency)
+        self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(debts))
 
@@ -1767,6 +1771,7 @@ class DebtsTab(QWidget):
                     me_paid += self.converter.convert(debt.paid_amount, debt.currency, base_currency)
                     me_owed.append((debt.name, converted))
 
+        self.table.setUpdatesEnabled(True)
         self.total_debt_value.setText(f"{base_symbol}{me_debt:,.2f}")
         self.receivable_value.setText(f"{base_symbol}{other_receivable:,.2f}")
         self.remaining_value.setText(f"{base_symbol}{me_debt - me_paid:,.2f}")
@@ -2047,23 +2052,23 @@ class SQLTab(QWidget):
         if not sql:
             return
         try:
-            conn = sqlite3.connect(self.db.db_path)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            cur.execute(sql)
-            lowered = sql.lower()
-            is_select = lowered.startswith("select") or lowered.startswith("pragma") or lowered.startswith("explain")
-            if is_select:
-                rows = cur.fetchall()
-                self._show_rows(rows)
-                self.status_label.setText(f"{len(rows)} row(s) returned.")
-            else:
-                conn.commit()
-                self.status_label.setText(f"Executed. {cur.rowcount} row(s) affected.")
-                self.result_table.setRowCount(0)
-                self.result_table.setColumnCount(0)
-                self._refresh_other_tabs()
-            conn.close()
+            with self.db._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                cur.execute(sql)
+                is_query = cur.description is not None
+                if is_query:
+                    rows = cur.fetchall()
+                    self._show_rows(rows)
+                    self.status_label.setText(f"{len(rows)} row(s) returned.")
+                else:
+                    conn.commit()
+                    if getattr(self.db, "in_memory", False):
+                        self.db.persist_encrypted()
+                    self.status_label.setText(f"Executed. {cur.rowcount} row(s) affected.")
+                    self.result_table.setRowCount(0)
+                    self.result_table.setColumnCount(0)
+                    self._refresh_other_tabs()
         except Exception as e:
             self.result_table.setRowCount(0)
             self.result_table.setColumnCount(0)
@@ -2238,13 +2243,28 @@ class ExportDialog(QDialog):
         btns.addWidget(cancel_btn)
         layout.addLayout(btns)
 
+    @staticmethod
+    def _sanitize_csv_cell(value):
+        if isinstance(value, str):
+            stripped = value.lstrip()
+            if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
+                # Leave plain numeric strings like -12.34 untouched
+                try:
+                    float(stripped)
+                except ValueError:
+                    return "'" + value
+        return value
+
+    @staticmethod
+    def _safe_filename(table_name: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", table_name).strip("._")
+        return cleaned or "table"
+
     def _tables(self):
-        conn = sqlite3.connect(self.db.db_path)
-        cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        tables = [r[0] for r in cur.fetchall()]
-        conn.close()
-        return tables
+        with self.db._connect() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            return [r[0] for r in cur.fetchall()]
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Select Output Folder")
@@ -2267,27 +2287,30 @@ class ExportDialog(QDialog):
         if not out_dir or not os.path.isdir(out_dir):
             self.status_label.setText("Please choose a valid output folder.")
             return
-        conn = sqlite3.connect(self.db.db_path)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
+        real_out = os.path.realpath(out_dir)
         written = 0
-        for t in tables:
-            try:
-                cur.execute(f"SELECT * FROM {t}")
-                rows = cur.fetchall()
-                cols = [d[0] for d in cur.description]
-                path = os.path.join(out_dir, f"{t}.csv")
-                with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(cols)
-                    for row in rows:
-                        writer.writerow([row[c] for c in cols])
-                written += 1
-            except Exception as e:
-                self.status_label.setText(f"Error exporting '{t}': {e}")
-                conn.close()
-                return
-        conn.close()
+        with self.db._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            for t in tables:
+                try:
+                    safe_ident = '"' + t.replace('"', '""') + '"'
+                    cur.execute(f"SELECT * FROM {safe_ident}")
+                    rows = cur.fetchall()
+                    cols = [d[0] for d in cur.description]
+                    fname = f"{self._safe_filename(t)}.csv"
+                    path = os.path.realpath(os.path.join(real_out, fname))
+                    if os.path.commonpath([real_out, path]) != real_out:
+                        raise ValueError(f"Invalid output path for table '{t}'.")
+                    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                        writer = csv.writer(f)
+                        writer.writerow([self._sanitize_csv_cell(c) for c in cols])
+                        for row in rows:
+                            writer.writerow([self._sanitize_csv_cell(row[c]) for c in cols])
+                    written += 1
+                except Exception as e:
+                    self.status_label.setText(f"Error exporting '{t}': {e}")
+                    return
         self.status_label.setText(f"Exported {written} table(s) to {out_dir}")
         self.accept()
 
@@ -2492,36 +2515,96 @@ class SettingsTab(QWidget):
             "Encryption is currently ENABLED." if enabled else "Encryption is currently disabled."
         )
 
+    def _verify_current_password(self, meta: dict) -> bool:
+        cur_pw, ok = QInputDialog.getText(
+            self, "Verify Current Password",
+            "Enter your current password to continue:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok or not cur_pw:
+            return False
+        try:
+            salt = bytes.fromhex(meta.get("salt", ""))
+            cur_key = derive_key(cur_pw, salt)
+            aad = (
+                _build_aad(meta.get("salt", ""), meta.get("schema_version", SCHEMA_VERSION))
+                if meta.get("aad_version") == AAD_VERSION else None
+            )
+            if not check_verifier(cur_key, meta.get("verifier", ""), aad=aad):
+                QMessageBox.warning(self, "Error", "Current password is incorrect.")
+                return False
+            return True
+        except Exception:
+            QMessageBox.warning(self, "Error", "Could not verify current password.")
+            return False
+
     def apply_encryption(self):
+        current_meta = load_meta(self.db.db_path)
+        was_encrypted = bool(current_meta.get("encryption"))
+
         if self.enc_check.isChecked():
             pw = self.enc_pw.text()
             if not pw:
                 QMessageBox.warning(self, "Error", "Please enter a password.")
                 return
+            if len(pw) < 8:
+                QMessageBox.warning(self, "Weak Password", "Please use a password with at least 8 characters.")
+                return
             if pw != self.enc_pw2.text():
                 QMessageBox.warning(self, "Error", "Passwords do not match.")
                 return
+            if was_encrypted and not self._verify_current_password(current_meta):
+                return
+
             salt = gen_salt()
+            salt_hex = salt.hex()
             key = derive_key(pw, salt)
-            verifier = make_verifier(key)
-            save_meta(self.db.db_path, {"encryption": True, "salt": salt.hex(), "verifier": verifier})
-            encrypt_file(self.db.db_path, enc_path(self.db.db_path), key)
-            self.db.crypto_key = key
-            self.enc_status.setText("Encryption enabled. The database is now encrypted with AES-256.")
+            aad = _build_aad(salt_hex, SCHEMA_VERSION)
+            verifier = make_verifier(key, aad=aad)
+
+            # Encrypt atomically FIRST before updating .meta (prevents lockout on failure)
+            plaintext = self.db.export_bytes()
+            blob = encrypt_bytes(plaintext, key, aad=aad)
+            _atomic_write_bytes(enc_path(self.db.db_path), blob, restrict_mode=True)
+
+            new_meta = {
+                "encryption": True,
+                "salt": salt_hex,
+                "verifier": verifier,
+                "aad_version": AAD_VERSION,
+                "schema_version": SCHEMA_VERSION,
+            }
+            save_meta(self.db.db_path, new_meta)
+
+            # Switch live DB into encrypted in-memory mode and securely delete any plaintext disk file
+            self.db.switch_to_memory(key, plaintext)
+            if os.path.exists(self.db.db_path):
+                secure_delete(self.db.db_path)
+
+            self.enc_status.setText("Encryption enabled. The database is now encrypted in memory and at rest (AES-256-GCM).")
             QMessageBox.information(
                 self, "Encryption",
                 "Encryption enabled. From the next login you will need this password to open the database.",
             )
         else:
-            meta = load_meta(self.db.db_path)
+            if was_encrypted and not self._verify_current_password(current_meta):
+                self._refresh_enc_ui()
+                return
+            plaintext = self.db.export_bytes()
+            self.db.switch_to_file(plaintext)
+
+            meta = dict(current_meta)
             meta["encryption"] = False
             meta.pop("salt", None)
             meta.pop("verifier", None)
+            meta.pop("aad_version", None)
+            meta.pop("enc_sha256", None)
+            meta.pop("db_md5", None)
             save_meta(self.db.db_path, meta)
+
             ep = enc_path(self.db.db_path)
             if os.path.exists(ep):
                 secure_delete(ep)
-            self.db.crypto_key = None
             self.enc_status.setText("Encryption disabled. The database is stored unencrypted.")
             QMessageBox.information(self, "Encryption", "Encryption disabled. Data is now stored unencrypted.")
         self.enc_pw.clear()

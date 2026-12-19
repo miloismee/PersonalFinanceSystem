@@ -127,7 +127,7 @@ class MplCanvas(FigureCanvas):
         w = event.size().width()
         h = event.size().height()
         if w > 0 and h > 0 and self.figure is not None:
-            self.figure.set_size_inches(w / self.figure.dpi, h / self.figure.dpi)
+            self.figure.set_size_inches(w / self.figure.dpi, h / self.figure.dpi, forward=False)
         super().resizeEvent(event)
 
     def wheelEvent(self, event):
@@ -337,6 +337,7 @@ def enable_line_hover(canvas, fig, ax, labels, series, symbol=""):
         linestyle="--", visible=False, zorder=99
     )
     n = len(labels)
+    last_idx = {"v": None}
 
     def _motion(event):
         tip = _get_global_tip()
@@ -344,6 +345,7 @@ def enable_line_hover(canvas, fig, ax, labels, series, symbol=""):
             tip.hide_tip()
             if vline.get_visible():
                 vline.set_visible(False)
+                last_idx["v"] = None
                 fig.canvas.draw_idle()
             return
         xdata = event.xdata
@@ -359,6 +361,7 @@ def enable_line_hover(canvas, fig, ax, labels, series, symbol=""):
             tip.hide_tip()
             if vline.get_visible():
                 vline.set_visible(False)
+                last_idx["v"] = None
                 fig.canvas.draw_idle()
             return
         period = labels[idx] if idx < len(labels) else ""
@@ -366,13 +369,16 @@ def enable_line_hover(canvas, fig, ax, labels, series, symbol=""):
         pos = _canvas_global_pos(canvas, event)
         if pos is not None:
             tip.show_at(text, pos)
-        vline.set_xdata([idx, idx])
-        vline.set_visible(True)
-        fig.canvas.draw_idle()
+        if last_idx["v"] != idx or not vline.get_visible():
+            last_idx["v"] = idx
+            vline.set_xdata([idx, idx])
+            vline.set_visible(True)
+            fig.canvas.draw_idle()
 
     def _on_leave():
         if vline.get_visible():
             vline.set_visible(False)
+            last_idx["v"] = None
             fig.canvas.draw_idle()
 
     binder.rebind(_motion, on_leave=_on_leave)

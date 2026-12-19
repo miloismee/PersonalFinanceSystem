@@ -4,6 +4,7 @@ import gc
 import os
 import sqlite3
 import sys
+import threading
 
 os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
 
@@ -16,11 +17,12 @@ from PySide6.QtWidgets import (
 )
 
 from core import (
-    CurrencyConverter, Database, authenticate, check_verifier, decrypt_file,
-    derive_key, device_name, download as drive_download, enc_path, encrypt_file,
-    format_local_time, get_last_synced_at, get_used_currencies,
-    is_authenticated, is_available, is_client_configured, iso_to_epoch,
-    load_meta, remote_meta, secure_delete, upload as drive_upload,
+    AAD_VERSION, CurrencyConverter, Database, SCHEMA_VERSION, _build_aad,
+    authenticate, check_verifier, decrypt_bytes, derive_key, device_name,
+    download as drive_download, enc_path, encrypt_bytes, format_local_time,
+    get_last_synced_at, get_used_currencies, is_authenticated, is_available,
+    is_client_configured, iso_to_epoch, load_meta, make_verifier, remote_meta,
+    save_meta, secure_delete, upload as drive_upload,
 )
 
 FONT_FAMILY = '"Segoe UI", "Microsoft JhengHei", "Microsoft YaHei", sans-serif'
@@ -55,7 +57,8 @@ TAB_ATTRS = {
     5: "debts_tab",
     6: "notes_tab",
     7: "sql_tab",
-    8: "settings_tab",
+    8: "report_tab",
+    9: "settings_tab",
 }
 
 
@@ -75,15 +78,19 @@ class LoginWindow(QDialog):
         self.db = None
 
         self.meta = load_meta(db_path)
-        self.encrypted = bool(self.meta.get("encryption"))
+        self.meta_error = self.meta.get("_meta_error")
+        self.encrypted = bool(self.meta.get("encryption")) or os.path.exists(enc_path(db_path))
         self.salt = None
         self.verifier = None
-        if self.encrypted:
+        if self.encrypted and not self.meta_error:
             try:
-                self.salt = bytes.fromhex(self.meta.get("salt", ""))
+                salt_hex = self.meta.get("salt", "")
+                self.salt = bytes.fromhex(salt_hex) if salt_hex else None
                 self.verifier = self.meta.get("verifier", "")
+                if not self.salt or not self.verifier:
+                    self.meta_error = "Encryption metadata is missing or corrupt."
             except Exception:
-                self.encrypted = False
+                self.meta_error = "Encryption metadata is missing or corrupt."
 
         self.setWindowTitle("Personal Finance System")
         self.setMinimumWidth(380)
@@ -157,6 +164,9 @@ class LoginWindow(QDialog):
 
     def _try_open(self):
         self.error_label.setText("")
+        if self.meta_error:
+            self.error_label.setText(self.meta_error)
+            return
         if self.encrypted:
             password = self.pw_edit.text()
             if not password:
@@ -166,7 +176,11 @@ class LoginWindow(QDialog):
                 self.error_label.setText("Encryption metadata is missing or corrupt.")
                 return
             key = derive_key(password, self.salt)
-            if not check_verifier(key, self.verifier):
+            aad = (
+                _build_aad(self.meta.get("salt", ""), self.meta.get("schema_version", SCHEMA_VERSION))
+                if self.meta.get("aad_version") == AAD_VERSION else None
+            )
+            if not check_verifier(key, self.verifier, aad=aad):
                 self.error_label.setText("Incorrect password. Please try again.")
                 return
             src = enc_path(self.db_path)
@@ -176,18 +190,50 @@ class LoginWindow(QDialog):
                 )
                 return
             try:
-                decrypt_file(src, self.db_path, key)
+                with open(src, "rb") as f:
+                    blob = f.read()
+                plaintext = decrypt_bytes(blob, key, aad=aad)
             except Exception:
-                self.error_label.setText("Failed to decrypt the database.")
+                self.error_label.setText("Failed to decrypt the database (file may be tampered or corrupt).")
+                return
+
+            # If a stray plaintext finance.db exists from an older version/crash, warn and shred it after unlock.
+            if os.path.exists(self.db_path):
+                QMessageBox.warning(
+                    self, "Stray Plaintext File Detected",
+                    "An unencrypted leftover database file was found on disk. "
+                    "Your encrypted data has been unlocked in memory only; "
+                    "the leftover plaintext file will be securely deleted."
+                )
+                secure_delete(self.db_path)
+
+            try:
+                self.db = Database(
+                    self.db_path,
+                    crypto_key=key,
+                    plaintext_bytes=plaintext,
+                    in_memory=True,
+                )
+                # Transparently upgrade legacy un-AAD'd encrypted DB to AAD-bound format v2
+                if self.meta.get("aad_version") != AAD_VERSION:
+                    new_meta = dict(self.meta)
+                    new_meta["aad_version"] = AAD_VERSION
+                    new_meta["schema_version"] = SCHEMA_VERSION
+                    new_aad = _build_aad(new_meta.get("salt", ""), SCHEMA_VERSION)
+                    new_meta["verifier"] = make_verifier(key, aad=new_aad)
+                    self.meta = new_meta
+                    save_meta(self.db_path, new_meta)
+                    self.db.persist_encrypted()
+            except Exception as e:
+                self.error_label.setText(f"Failed to open encrypted database in memory: {e}")
                 return
             self.key = key
-
-        try:
-            self.db = Database(self.db_path)
-            self.db.crypto_key = self.key
-        except Exception as e:
-            self.error_label.setText(f"Failed to open database: {e}")
-            return
+        else:
+            try:
+                self.db = Database(self.db_path)
+            except Exception as e:
+                self.error_label.setText(f"Failed to open database: {e}")
+                return
         self.accept()
 
 
@@ -212,16 +258,13 @@ class _HoverSidebar(QFrame):
             }
         """)
 
-    def bind_items(self, logo_label, nav_items):
-        self._logo_label = logo_label
+    def bind_items(self, nav_items):
         self._nav_items = nav_items
         self.set_expanded(False)
 
     def set_expanded(self, expanded: bool):
         self._expanded = expanded
         self.setFixedWidth(self.EXPANDED_WIDTH if expanded else self.COLLAPSED_WIDTH)
-        if self._logo_label is not None:
-            self._logo_label.setText("\U0001F4B0 Finance Manager" if expanded else "\U0001F4B0")
         for btn, icon, label in self._nav_items:
             if expanded:
                 btn.setText(f"{icon}  {label}")
@@ -276,6 +319,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.db = db
         self._tabs = {}
+        self._tab_versions = {}
         app = QApplication.instance()
         if app is not None and not getattr(app, "_wheel_filter_installed", False):
             from ui import WheelScrollPassthrough
@@ -289,9 +333,14 @@ class MainWindow(QMainWindow):
         self.resize(w, h)
         self.move((screen.width() - w) // 2, (screen.height() - h) // 2)
         self.setMinimumSize(1024, 680)
-        CurrencyConverter().prefetch_rates(
-            get_used_currencies(self.db), self.db.get_base_currency()
-        )
+        # Non-blocking background exchange-rate prefetch
+        used_curs = get_used_currencies(self.db)
+        base_cur = self.db.get_base_currency()
+        threading.Thread(
+            target=CurrencyConverter().prefetch_rates,
+            args=(used_curs, base_cur),
+            daemon=True,
+        ).start()
         self.setup_ui()
 
     def setup_ui(self):
@@ -314,20 +363,6 @@ class MainWindow(QMainWindow):
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
-        logo_label = QLabel("\U0001F4B0")
-        logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        _set_cjk_font(logo_label)
-        logo_label.setStyleSheet("""
-            QLabel {
-                color: white;
-                font-size: 17px;
-                font-weight: bold;
-                padding: 14px 4px;
-                background-color: #1a252f;
-            }
-        """)
-        sidebar_layout.addWidget(logo_label)
-
         nav_defs = [
             ("\U0001F4CA", "Dashboard", 0),
             ("\U0001F4C8", "Budget", 1),
@@ -337,7 +372,8 @@ class MainWindow(QMainWindow):
             ("\U0001F3E6", "Debts", 5),
             ("\U0001F4DD", "Notes", 6),
             ("\U0001F4BB", "SQL", 7),
-            ("\u2699\uFE0F", "Settings", 8),
+            ("\U0001F4C4", "Report", 8),
+            ("\u2699\uFE0F", "Settings", 9),
         ]
 
         self.nav_buttons = []
@@ -352,7 +388,7 @@ class MainWindow(QMainWindow):
             self.nav_buttons.append(btn)
             nav_items.append((btn, icon, label))
 
-        self.sidebar.bind_items(logo_label, nav_items)
+        self.sidebar.bind_items(nav_items)
 
         sidebar_layout.addSpacerItem(QSpacerItem(
             20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding
@@ -394,6 +430,9 @@ class MainWindow(QMainWindow):
             from tabs_manage import SQLTab
             tab = SQLTab(self.db)
         elif index == 8:
+            from tabs_overview import ReportTab
+            tab = ReportTab(self.db)
+        elif index == 9:
             from tabs_manage import SettingsTab
             tab = SettingsTab(self.db)
             tab.base_currency_changed.connect(self.on_base_currency_changed)
@@ -411,16 +450,23 @@ class MainWindow(QMainWindow):
         return tab
 
     def on_base_currency_changed(self, currency: str):
-        CurrencyConverter().prefetch_rates(
-            get_used_currencies(self.db), currency
-        )
+        used_curs = get_used_currencies(self.db)
+        threading.Thread(
+            target=CurrencyConverter().prefetch_rates,
+            args=(used_curs, currency),
+            daemon=True,
+        ).start()
+        self.db.data_version += 1
         self.refresh_all_tabs()
 
     def refresh_all_tabs(self):
-        for index in (0, 1, 2, 3, 4, 5, 6):
-            tab = self._tabs.get(index)
-            if tab is not None:
+        # Mark all tabs dirty; only refresh the currently visible tab immediately.
+        self._tab_versions.clear()
+        cur_widget = self.stack.currentWidget()
+        for index, tab in self._tabs.items():
+            if tab is cur_widget and callable(getattr(tab, "refresh", None)):
                 tab.refresh()
+                self._tab_versions[index] = self.db.data_version
         self.update_total_balance()
 
     def switch_tab(self, index: int):
@@ -429,8 +475,10 @@ class MainWindow(QMainWindow):
         for i, btn in enumerate(self.nav_buttons):
             btn.setChecked(i == index)
         refresh = getattr(tab, "refresh", None)
-        if callable(refresh):
+        cur_ver = getattr(self.db, "data_version", 0)
+        if callable(refresh) and self._tab_versions.get(index) != cur_ver:
             refresh()
+            self._tab_versions[index] = getattr(self.db, "data_version", cur_ver)
         self.update_total_balance()
 
     def update_total_balance(self):
@@ -567,25 +615,7 @@ def main():
 
     db_path = "finance.db"
 
-    def _attempt_db(path):
-        try:
-            return Database(path)
-        except sqlite3.DatabaseError:
-            return None
-
-    def open_plaintext(path):
-        db = _attempt_db(path)
-        if db is not None:
-            return db
-        gc.collect()
-        if os.path.exists(enc_path(path)) and os.path.exists(path):
-            try:
-                os.remove(path)
-            except Exception:
-                pass
-        return _attempt_db(path)
-
-    open_plaintext(db_path)
+    # Never open, create, or delete plaintext finance.db before authentication.
 
     QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
     app.setStyle("Fusion")
@@ -664,10 +694,11 @@ def main():
 
     rc = app.exec()
 
-    meta = load_meta(db.db_path)
-    if meta.get("encryption") and db.crypto_key:
-        encrypt_file(db.db_path, enc_path(db.db_path), db.crypto_key)
-        secure_delete(db.db_path)
+    if getattr(db, "in_memory", False) and db.crypto_key:
+        db.persist_encrypted()
+        db.close()
+        if os.path.exists(db.db_path):
+            secure_delete(db.db_path)
 
     sys.exit(rc)
 
